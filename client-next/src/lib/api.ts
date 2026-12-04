@@ -1451,3 +1451,38 @@ export function generateNlSql(
     connectionId,
   )
 }
+
+// ---- Agent write proposals (pglens mcp) -------------------------------------------
+
+const AgentProposalSchema = z.object({
+  id: z.string(),
+  connectionId: z.string(),
+  connectionName: z.string().optional().nullable(),
+  schema: z.string().optional(),
+  sql: z.string(),
+  reason: z.string(),
+  status: z.enum(['pending', 'running', 'applied', 'failed', 'rejected']),
+  createdAt: z.string(),
+  decidedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  note: z.string().nullable().optional(),
+  error: z.string().optional(),
+  results: z.array(z.object({ command: z.string().nullable(), rowCount: z.number() })).optional(),
+})
+export type AgentProposal = z.infer<typeof AgentProposalSchema>
+
+const AgentProposalsResponse = z.object({ proposals: z.array(AgentProposalSchema) })
+const AgentProposalResponse = z.object({ proposal: AgentProposalSchema })
+
+export function listAgentProposals(signal?: AbortSignal) {
+  return api('/api/agent-proposals', AgentProposalsResponse, { signal })
+}
+
+/** Runs the proposal's SQL in one transaction on its connection. */
+export function approveAgentProposal(id: string) {
+  return postJson(`/api/agent-proposals/${id}/approve`, {}, AgentProposalResponse)
+}
+
+export function rejectAgentProposal(id: string, note?: string) {
+  return postJson(`/api/agent-proposals/${id}/reject`, { note }, AgentProposalResponse)
+}

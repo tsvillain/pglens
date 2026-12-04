@@ -36,6 +36,7 @@ const views = require('../db/views');
 const savedQueries = require('../db/savedQueries');
 const queryHistory = require('../db/queryHistory');
 const aiAssistant = require('../ai/assistant');
+const proposals = require('../db/proposals');
 const { sendError, codes } = require('../http/errors');
 const { validate } = require('../http/validate');
 const logger = require('../log');
@@ -1740,6 +1741,64 @@ const AiConfigBody = z.object({
   // Base URL of a local Ollama daemon (only meaningful for the ollama provider).
   ollamaHost: z.string().url().max(500).optional(),
 });
+
+// ---- Agent write proposals --------------------------------------------------
+//
+// `pglens mcp` queues writes from coding agents as files (src/db/proposals.js).
+// Nothing runs until the user approves one here; then the server runs all of
+// its statements in one transaction on the saved connection it names.
+
+const ProposalIdParam = z.object({ id: z.string().uuid() });
+const RejectBody = z.object({ note: z.string().max(2000).optional() });
+
+router.get('/agent-proposals', (_req, res) => {
+  res.json({ proposals: proposals.list() });
+});
+
+router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }), async (req, res) => {
+  const p = proposals.get(req.params.id);
+  if (!p) return sendError(res, 404, codes.NOT_FOUND, 'Proposal not found');
+  const pool = getPool(p.connectionId);
+  if (!pool) {
+    return sendError(res, 503, codes.NO_CONNECTION, `Connection "${p.connectionName}" is not open in pglens`, {
+      hint: 'Reconnect it from the sidebar, then approve again.',
+    });
+  }
+  const moved = proposals.transition(p.id, 'pending', { status: 'running', decidedAt: new Date().toISOString() });
+  if (moved.error) return sendError(res, 409, codes.CONFLICT, `Proposal is already ${moved.proposal.status}`);
+
+  const statements = splitStatements(p.sql);
+  try {
+    const results = await pool.transaction(async (tx) => {
+      await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
+      const out = [];
+      for (const stmt of statements) {
+        const r = await tx.query(stmt);
+        out.push({ command: r.command || null, rowCount: r.rowCount ?? 0 });
+      }
+      return out;
+    });
+    const done = proposals.transition(p.id, 'running', { status: 'applied', results, finishedAt: new Date().toISOString() });
+    logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
+    res.json({ proposal: done.proposal });
+  } catch (err) {
+    const done = proposals.transition(p.id, 'running', { status: 'failed', error: err.message, finishedAt: new Date().toISOString() });
+    logger.warn({ proposal: p.id, err: err.message }, 'agent proposal failed');
+    res.json({ proposal: done.proposal });
+  }
+});
+
+router.post('/agent-proposals/:id/reject',
+  validate({ params: ProposalIdParam, body: RejectBody }),
+  (req, res) => {
+    const note = req.body.note?.trim() || null;
+    const moved = proposals.transition(req.params.id, 'pending', {
+      status: 'rejected', note, decidedAt: new Date().toISOString(),
+    });
+    if (moved.error === 'not_found') return sendError(res, 404, codes.NOT_FOUND, 'Proposal not found');
+    if (moved.error) return sendError(res, 409, codes.CONFLICT, `Proposal is already ${moved.proposal.status}`);
+    res.json({ proposal: moved.proposal });
+  });
 
 router.get('/ai/config', async (_req, res) => {
   try {
