@@ -9,6 +9,8 @@
  *   2. every query runs in a `READ ONLY` transaction that is always rolled
  *      back, so Postgres itself refuses any write the gate missed;
  *   3. a statement timeout and a row cap.
+ * Writes are only proposed (`propose_write`): they land in a queue the user
+ * approves in the pglens UI, and the pglens server runs them (src/db/proposals.js).
  * Result values in credential-like columns, and in the user's AI-mode
  * redaction rules, are masked before they reach the agent. Every call is
  * logged to the pglens log (`pglens logs`), tagged `mcp`.
@@ -23,12 +25,15 @@ const logger = require('./log');
 const { quoteIdent } = require('./db/identifier');
 const { splitStatements } = require('./db/statements');
 const { isReadOnly, compileRedactRules, getConfig } = require('./ai/assistant');
+const proposals = require('./db/proposals');
 
 const VERSION = require('../package.json').version;
 const DEFAULT_ROWS = 100;
 const MAX_ROWS = 1000;
 const MAX_CELL_CHARS = 2000;
 const STATEMENT_TIMEOUT_MS = 15000;
+const PROPOSAL_WAIT_MS = 45000;
+const PROPOSAL_POLL_MS = 1000;
 
 // ---- Database side ----------------------------------------------------------
 
@@ -118,9 +123,52 @@ const TOOLS = [
   },
 ].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } }));
 
+TOOLS.push(
+  {
+    name: 'propose_write',
+    description:
+      'Propose a change (INSERT, UPDATE, DELETE, DDL, a migration). It does NOT run now: the user reviews the SQL '
+      + 'in pglens and approves or rejects it. Approved SQL runs as one transaction, all or nothing. '
+      + `Waits up to ${PROPOSAL_WAIT_MS / 1000}s for the decision; if still pending, returns the id for proposal_status. `
+      + 'Give a reason the user can judge the change by.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sql: { type: 'string', description: 'The full SQL to run. Several statements are allowed.' },
+        reason: { type: 'string', description: 'Why this change is needed, in one or two sentences.' },
+      },
+      required: ['sql', 'reason'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'proposal_status',
+    description: 'Status of a proposal from propose_write: pending, running, applied, failed or rejected, with the result or the reviewer\'s note.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+);
+
+// What the agent sees of a proposal.
+function proposalView(p) {
+  const out = { id: p.id, status: p.status };
+  if (p.status === 'pending') out.message = 'Waiting for the user to approve or reject it in pglens (Agent requests). Call proposal_status later.';
+  if (p.status === 'running') out.message = 'Approved and running.';
+  if (p.status === 'applied') out.results = p.results;
+  if (p.status === 'failed') out.error = `${p.error} (nothing was applied: the transaction rolled back)`;
+  if (p.status === 'rejected') out.note = p.note || 'Rejected without a note. Ask the user what to change.';
+  return out;
+}
+
 class ToolError extends Error {}
 
-function createTools({ sql, schema, redact = [] }) {
+function createTools({ sql, schema, redact = [], connectionId = null, label = '', waitMs = PROPOSAL_WAIT_MS }) {
   const isRedacted = compileRedactRules(redact);
 
   return {
@@ -190,6 +238,36 @@ function createTools({ sql, schema, redact = [] }) {
         rows: shaped,
       };
     },
+
+    async propose_write({ sql: text, reason }) {
+      if (!connectionId) {
+        throw new ToolError(
+          'Proposals need a saved pglens connection; this server was started with --url. '
+          + 'Show the SQL to the user to run themselves.',
+        );
+      }
+      if (!splitStatements(text || '').length) throw new ToolError('`sql` is required.');
+      let p;
+      try {
+        p = proposals.create({ connectionId, connectionName: label, schema, sql: text, reason });
+      } catch (err) {
+        throw new ToolError(err.message);
+      }
+      // ponytail: polls the file once a second; a watcher if the delay matters.
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, Math.min(PROPOSAL_POLL_MS, waitMs)));
+        const now = proposals.get(p.id);
+        if (now && now.status !== 'pending' && now.status !== 'running') return proposalView(now);
+      }
+      return proposalView(proposals.get(p.id) || p);
+    },
+
+    async proposal_status({ id }) {
+      const p = proposals.get(id);
+      if (!p || p.connectionId !== connectionId) throw new ToolError(`No proposal ${id}.`);
+      return proposalView(p);
+    },
   };
 }
 
@@ -224,8 +302,8 @@ async function handleMessage(msg, { tools, label }) {
         serverInfo: { name: 'pglens', version: VERSION },
         instructions:
           `Read-only access to the Postgres database "${label}". Call list_tables, then describe_table, `
-          + 'then query. You cannot change data or schema here: when a change is needed, write the SQL '
-          + 'or migration and hand it to the user to review and run.',
+          + 'then query. To change data or schema, call propose_write: the user approves or rejects it '
+          + 'in pglens, and only approved SQL runs.',
       });
     case 'ping':
       return reply({});
@@ -238,7 +316,7 @@ async function handleMessage(msg, { tools, label }) {
       const args = params.arguments || {};
       try {
         const result = await fn(args);
-        logger.info({ mcp: params.name, sql: args.sql, table: args.table, ms: Date.now() - started }, 'mcp call');
+        logger.info({ mcp: params.name, sql: args.sql, table: args.table, proposal: result.id, ms: Date.now() - started }, 'mcp call');
         return reply({ content: [{ type: 'text', text: toJson(result) }] });
       } catch (err) {
         logger.warn({ mcp: params.name, sql: args.sql, table: args.table, err: err.message }, 'mcp call failed');
@@ -256,9 +334,9 @@ async function handleMessage(msg, { tools, label }) {
  * Serve MCP on stdin/stdout until stdin closes. stdout carries protocol
  * messages only; anything human goes to stderr.
  */
-async function serveStdio({ sql, schema, label }) {
+async function serveStdio({ sql, schema, label, connectionId }) {
   const { redact } = await getConfig().catch(() => ({ redact: [] }));
-  const tools = createTools({ sql, schema, redact });
+  const tools = createTools({ sql, schema, redact, connectionId, label });
   const rl = readline.createInterface({ input: process.stdin });
   const pending = new Set();
 
@@ -283,4 +361,4 @@ async function serveStdio({ sql, schema, label }) {
   await sql.end({ timeout: 2 });
 }
 
-module.exports = { serveStdio, handleMessage, createTools, shapeRows, readOnlyQuery, TOOLS };
+module.exports = { serveStdio, handleMessage, createTools, shapeRows, readOnlyQuery, proposalView, TOOLS };

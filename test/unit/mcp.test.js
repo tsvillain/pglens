@@ -53,10 +53,46 @@ test('notifications get no reply; unknown methods get -32601', async () => {
   assert.equal(res.error.code, -32601);
 });
 
-test('tools/list marks every tool read-only', async () => {
+test('tools/list: only propose_write is marked as a write', async () => {
   const res = await handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { tools: {} });
-  assert.deepEqual(res.result.tools.map((t) => t.name), ['list_tables', 'describe_table', 'query']);
-  assert.ok(TOOLS.every((t) => t.annotations.readOnlyHint === true));
+  assert.deepEqual(res.result.tools.map((t) => t.name),
+    ['list_tables', 'describe_table', 'query', 'propose_write', 'proposal_status']);
+  assert.deepEqual(TOOLS.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ['propose_write']);
+});
+
+test('propose_write is refused without a saved connection (--url)', async () => {
+  const res = await call(createTools({ sql: fakeSql(), schema: 'public' }), 'propose_write', { sql: 'DELETE FROM t', reason: 'x' });
+  assert.equal(res.result.isError, true);
+  assert.match(res.result.content[0].text, /saved pglens connection/);
+});
+
+test('propose_write queues a pending file and returns pending after the wait', async () => {
+  const proposals = require('../../src/db/proposals');
+  const tools = createTools({ sql: fakeSql(), schema: 'app', connectionId: 'c1', label: 'db', waitMs: 10 });
+  const noReason = await call(tools, 'propose_write', { sql: 'DELETE FROM t', reason: ' ' });
+  assert.equal(noReason.result.isError, true);
+
+  const res = await call(tools, 'propose_write', { sql: 'DELETE FROM t WHERE id = 1', reason: 'remove test row' });
+  const body = JSON.parse(res.result.content[0].text);
+  assert.equal(body.status, 'pending');
+  const stored = proposals.get(body.id);
+  assert.equal(stored.connectionId, 'c1');
+  assert.equal(stored.schema, 'app');
+
+  // Another connection's server can't read it.
+  const other = createTools({ sql: fakeSql(), schema: 'app', connectionId: 'c2' });
+  assert.equal((await call(other, 'proposal_status', { id: body.id })).result.isError, true);
+
+  // A decision is seen by proposal_status; a second decision conflicts.
+  assert.equal(proposals.transition(body.id, 'pending', { status: 'rejected', note: 'no' }).proposal.status, 'rejected');
+  assert.equal(proposals.transition(body.id, 'pending', { status: 'running' }).error, 'conflict');
+  const status = JSON.parse((await call(tools, 'proposal_status', { id: body.id })).result.content[0].text);
+  assert.deepEqual(status, { id: body.id, status: 'rejected', note: 'no' });
+});
+
+test('proposals.get ignores ids that are not uuids (no path traversal)', () => {
+  const proposals = require('../../src/db/proposals');
+  assert.equal(proposals.get('../connections'), null);
 });
 
 test('unknown tool and prototype names are rejected', async () => {

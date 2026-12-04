@@ -157,7 +157,7 @@ function createPoolWrapper(sqlClient) {
         const tx = {
           query: async (queryText, params) => {
             const result = await sql.unsafe(queryText, params || []);
-            return { rows: result, fields: result.columns || [], rowCount: result.count };
+            return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
           },
         };
         return handler(tx);
@@ -507,7 +507,7 @@ async function openStandalone({ url, connection, schema } = {}) {
     throw new Error(`${connection ? `No connection "${connection}"` : 'Pick a connection with --connection'}. Saved:\n${names}`);
   }
   const sql = await openPool(rec.meta, await getPassword(rec.id), rec.sslMode);
-  return { sql, label: rec.name, schema: schema || rec.schema || 'public' };
+  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id };
 }
 
 module.exports = {

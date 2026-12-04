@@ -1,0 +1,144 @@
+/**
+ * Integration test: the approve-before-write loop end to end. A real pglens
+ * server and a real `pglens mcp` child share one sandbox HOME; the agent
+ * proposes over MCP, the "user" approves or rejects over the HTTP API, and the
+ * agent's propose_write call returns the outcome.
+ *
+ * Skips when PGLENS_TEST_DB_URL is unset.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const readline = require('node:readline');
+const { spawn } = require('node:child_process');
+
+const DB_URL = process.env.PGLENS_TEST_DB_URL;
+
+if (!DB_URL) {
+  test('proposals integration (skipped — set PGLENS_TEST_DB_URL to enable)', { skip: true }, () => {});
+  return;
+}
+
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'pglens-proposals-itest-'));
+process.env.HOME = sandbox;
+process.env.PGLENS_BIND = '127.0.0.1';
+process.env.PGLENS_LOG_LEVEL = 'warn';
+process.env.PGLENS_SECRET_STORE = 'file';
+process.env.PGLENS_NO_UPDATE_CHECK = '1';
+
+const postgres = require('postgres');
+const { startServer } = require('../../src/server');
+const { loadOrCreateToken } = require('../../src/auth');
+
+const BIN = path.join(__dirname, '..', '..', 'bin', 'pglens');
+const sql = postgres(DB_URL, { onnotice: () => {} });
+let baseUrl, jar, child, nextId = 1;
+const waiting = new Map();
+
+const http = (p, init = {}) =>
+  fetch(baseUrl + p, { ...init, headers: { 'content-type': 'application/json', cookie: jar, ...(init.headers || {}) } });
+
+function tool(name, args) {
+  const id = nextId++;
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  return new Promise((resolve) => waiting.set(id, (msg) => {
+    const text = msg.result.content[0].text;
+    resolve({ isError: !!msg.result.isError, text, body: msg.result.isError ? null : JSON.parse(text) });
+  }));
+}
+
+// Act as the user: wait for the newest pending proposal, then decide it.
+async function decideNext(action, body = {}) {
+  for (let i = 0; i < 50; i++) {
+    const { proposals } = await (await http('/api/agent-proposals')).json();
+    const p = proposals.find((x) => x.status === 'pending');
+    if (p) {
+      const res = await http(`/api/agent-proposals/${p.id}/${action}`, { method: 'POST', body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json() };
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('no pending proposal appeared');
+}
+
+test.before(async () => {
+  await sql.unsafe(`
+    DROP SCHEMA IF EXISTS prop_t CASCADE;
+    CREATE SCHEMA prop_t;
+    CREATE TABLE prop_t.items (id serial PRIMARY KEY, name text NOT NULL);
+    INSERT INTO prop_t.items (name) VALUES ('a'), ('b');
+  `).simple();
+
+  const { port } = await startServer({ standalone: false });
+  baseUrl = `http://127.0.0.1:${port}`;
+  jar = `pglens_token=${loadOrCreateToken()}`;
+  const conn = await http('/api/connect', {
+    method: 'POST',
+    body: JSON.stringify({ url: DB_URL, sslMode: 'disable', name: 'agent-db', schema: 'prop_t' }),
+  });
+  assert.equal(conn.status, 200);
+
+  child = spawn(process.execPath, [BIN, 'mcp', '--connection', 'agent-db', '--schema', 'prop_t'], {
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    waiting.get(msg.id)?.(msg);
+  });
+});
+
+test.after(async () => {
+  child.stdin.end();
+  await new Promise((r) => child.on('exit', r));
+  await sql.unsafe('DROP SCHEMA IF EXISTS prop_t CASCADE');
+  await sql.end();
+  setImmediate(() => process.exit(0)); // the in-process server keeps the loop alive
+});
+
+test('approved proposal runs in the agent schema and the agent sees row counts', async () => {
+  const [agent, user] = await Promise.all([
+    tool('propose_write', { sql: "INSERT INTO items (name) VALUES ('c'); UPDATE items SET name = upper(name)", reason: 'Seed and normalise names' }),
+    decideNext('approve'),
+  ]);
+  assert.equal(user.status, 200);
+  assert.equal(user.body.proposal.status, 'applied');
+  assert.equal(agent.body.status, 'applied');
+  assert.deepEqual(agent.body.results, [{ command: 'INSERT', rowCount: 1 }, { command: 'UPDATE', rowCount: 3 }]);
+  const rows = await sql`SELECT name FROM prop_t.items ORDER BY id`;
+  assert.deepEqual(rows.map((r) => r.name), ['A', 'B', 'C']);
+});
+
+test('a failing statement rolls back the whole proposal', async () => {
+  const [agent] = await Promise.all([
+    tool('propose_write', { sql: "INSERT INTO items (name) VALUES ('d'); INSERT INTO items (name) VALUES (NULL)", reason: 'Two inserts' }),
+    decideNext('approve'),
+  ]);
+  assert.equal(agent.body.status, 'failed');
+  assert.match(agent.body.error, /null value/);
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.items`;
+  assert.equal(n, 3);
+});
+
+test('rejected proposal returns the note and runs nothing', async () => {
+  const [agent] = await Promise.all([
+    tool('propose_write', { sql: 'DROP TABLE items', reason: 'Clean up' }),
+    decideNext('reject', { note: 'Keep the table, archive rows instead' }),
+  ]);
+  assert.equal(agent.body.status, 'rejected');
+  assert.equal(agent.body.note, 'Keep the table, archive rows instead');
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.items`;
+  assert.equal(n, 3);
+
+  const status = await tool('proposal_status', { id: agent.body.id });
+  assert.equal(status.body.status, 'rejected');
+});
+
+test('a decided proposal cannot be decided again', async () => {
+  const { proposals } = await (await http('/api/agent-proposals')).json();
+  const res = await http(`/api/agent-proposals/${proposals[0].id}/approve`, { method: 'POST', body: '{}' });
+  assert.equal(res.status, 409);
+});

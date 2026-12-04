@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
-import { X, Home, Table as TableIcon, Terminal, GitBranch, GitCompare, Activity, Timer, Lightbulb, Network, Puzzle } from 'lucide-react'
+import { X, Home, Table as TableIcon, Terminal, GitBranch, GitCompare, Activity, Timer, Lightbulb, Network, Puzzle, Bot } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
@@ -24,6 +24,7 @@ function routeToTab(pathname: string): Tab {
   if (pathname === '/index-assistant') return { kind: 'index-assistant' }
   if (pathname === '/schema-diff') return { kind: 'schema-diff' }
   if (pathname === '/extensions') return { kind: 'extensions' }
+  if (pathname === '/agent-requests') return { kind: 'agent-requests' }
   return { kind: 'home' }
 }
 
@@ -38,6 +39,7 @@ function tabIcon(t: Tab) {
     case 'index-assistant': return Lightbulb
     case 'schema-diff': return GitCompare
     case 'extensions': return Puzzle
+    case 'agent-requests': return Bot
     case 'home': return Home
   }
 }
