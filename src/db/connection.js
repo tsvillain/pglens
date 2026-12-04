@@ -157,7 +157,7 @@ function createPoolWrapper(sqlClient) {
         const tx = {
           query: async (queryText, params) => {
             const result = await sql.unsafe(queryText, params || []);
-            return { rows: result, fields: result.columns || [], rowCount: result.count };
+            return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
           },
         };
         return handler(tx);
@@ -188,7 +188,7 @@ function getSslConfig(sslMode) {
 }
 
 function poolConfig(sslMode) {
-  const cfg = { max: 10, idle_timeout: 30, connect_timeout: 10, timeout: 30 };
+  const cfg = { max: 10, idle_timeout: 30, connect_timeout: 10 };
   const ssl = getSslConfig(sslMode);
   if (ssl !== null) cfg.ssl = ssl;
   return cfg;
@@ -470,7 +470,48 @@ function getConnectionString(connectionId) {
   return conn ? maskedConnectionUrl({ ...conn.meta, password: true }) : null;
 }
 
+/**
+ * Open a standalone postgres.js client for one connection, outside the
+ * server's registry: `pglens mcp` runs as its own process, one per agent.
+ * Picks by `url`, else a saved connection by id or name, else the only saved
+ * one. Throws a message fit for the terminal when the choice is ambiguous.
+ */
+async function openStandalone({ url, connection, schema } = {}) {
+  if (url) {
+    const meta = parseConnectionUrl(url);
+    if (!meta) throw new Error('Could not parse connection string');
+    const password = meta.password;
+    delete meta.password;
+    // ponytail: no sslmode in the URL means plain TCP for a local database
+    // (docker, Supabase CLI) and best-effort TLS elsewhere, like libpq's prefer.
+    const local = ['localhost', '127.0.0.1', '::1'].includes(meta.host);
+    const sslMode = meta.params?.sslmode || (local ? 'disable' : 'prefer');
+    const sql = await openPool(meta, password, sslMode);
+    return { sql, label: meta.database || 'postgres', schema: schema || 'public' };
+  }
+  const saved = loadConnectionsFromFile().filter((r) => r.meta);
+  if (!saved.length) {
+    throw new Error('No saved connections. Add one in the pglens UI, or pass --url.');
+  }
+  let rec;
+  if (connection) {
+    const want = String(connection).toLowerCase();
+    const hits = saved.filter((r) => r.id === connection || String(r.name).toLowerCase() === want);
+    if (hits.length > 1) throw new Error(`More than one connection is named "${connection}". Pass its id.`);
+    rec = hits[0];
+  } else if (saved.length === 1) {
+    rec = saved[0];
+  }
+  if (!rec) {
+    const names = saved.map((r) => `  ${r.name}  (${r.id})`).join('\n');
+    throw new Error(`${connection ? `No connection "${connection}"` : 'Pick a connection with --connection'}. Saved:\n${names}`);
+  }
+  const sql = await openPool(rec.meta, await getPassword(rec.id), rec.sslMode);
+  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id };
+}
+
 module.exports = {
+  openStandalone,
   createPool,
   getPool,
   reserveConnection,

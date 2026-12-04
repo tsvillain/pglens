@@ -344,6 +344,33 @@ program
   });
 
 program
+  .command('mcp')
+  .description('Read-only database access for coding agents (MCP over stdio)')
+  .option('-c, --connection <name>', 'saved connection name or id (default: the only one)')
+  .option('--url <url>', 'connection URL instead of a saved connection')
+  .option('-s, --schema <schema>', 'schema to expose (default: the connection\'s)')
+  .addHelpText('after', `
+Add to an agent, e.g. Claude Code:
+  claude mcp add pglens -- pglens mcp --connection mydb
+
+Every query runs in a READ ONLY transaction that is rolled back. Calls are
+logged; see them with \`pglens logs\`.`)
+  .action(async (opts) => {
+    // stdout belongs to the protocol. Libraries that print (postgres.js
+    // warnings) must not corrupt it, so console.log goes to stderr too.
+    console.log = console.error;
+    try {
+      const { openStandalone } = require('../src/db/connection');
+      const conn = await openStandalone(opts);
+      await require('../src/mcp').serveStdio(conn);
+      process.exit(0);
+    } catch (err) {
+      console.error(`✗ pglens mcp: ${err.message}`);
+      process.exit(1);
+    }
+  });
+
+program
   .command('doctor')
   .description('Diagnose install problems (shadowed binaries, stale upgrades)')
   .action(() => {

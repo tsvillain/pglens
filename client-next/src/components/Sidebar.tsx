@@ -4,7 +4,7 @@ import {
   Link, useMatchRoute, useNavigate, useRouterState,
 } from '@tanstack/react-router'
 import {
-  Activity, Bookmark, ChevronDown, ChevronRight, Download, Eye, GitBranch,
+  Activity, Bookmark, Bot, ChevronDown, ChevronRight, Download, Eye, GitBranch,
   GitCompare, Lightbulb, MoreVertical, Network, Pencil, Plus, Power, Puzzle,
   Search, Table as TableIcon, Terminal, Timer,
 } from 'lucide-react'
@@ -16,6 +16,7 @@ import { Loading, Spinner } from '@/components/ui/spinner'
 import { ConnectionDialog } from '@/components/ConnectionDialog'
 import { ExportProgressToast } from '@/components/ExportProgressToast'
 import { ThemeToggle } from '@/components/ThemeToggle'
+import { useAgentProposals } from '@/pages/AgentRequests'
 import {
   disconnect, downloadBackup, listConnections, listSchemas, listTables,
   listViews, patchSchema, type Connection, type SavedView,
@@ -30,6 +31,8 @@ export function Sidebar() {
   const setActive = useConnectionStore((s) => s.setActive)
   const navigate = useNavigate()
   const matchRoute = useMatchRoute()
+  const agentProposals = useAgentProposals()
+  const pendingAgent = agentProposals.data?.proposals.filter((p) => p.status === 'pending').length ?? 0
   // Active view id is sourced from URL search params so the nested sidebar
   // entry highlights without needing a window.location peek.
   const activeViewId = useRouterState({
@@ -373,6 +376,28 @@ export function Sidebar() {
           </Link>
         </Section>
       )}
+
+      <Section title="Agents">
+        <Link
+          to="/agent-requests"
+          onClick={() => openTab({ kind: 'agent-requests' })}
+          className={cn(
+            'flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent',
+            !!matchRoute({ to: '/agent-requests' }) && 'bg-accent text-accent-foreground',
+          )}
+        >
+          <Bot className="h-3.5 w-3.5 text-muted-foreground" />
+          Agent requests
+          {pendingAgent > 0 && (
+            <span
+              className="ml-auto rounded-full bg-primary px-1.5 text-[11px] font-medium text-primary-foreground"
+              aria-label={`${pendingAgent} waiting`}
+            >
+              {pendingAgent}
+            </span>
+          )}
+        </Link>
+      </Section>
 
       <Section
         title={`Tables${tables.data ? ` · ${tables.data.length}` : ''}`}

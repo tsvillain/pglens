@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-05
+
+Coding agents. Give Claude Code, Cursor, Codex or any MCP client read-only
+access to one database, and approve every write it proposes before it runs.
+
+### Added
+
+- **`pglens mcp`** serves one saved connection to a coding agent over the Model
+  Context Protocol (stdio). Tools: `list_tables`, `describe_table` (columns,
+  keys, foreign keys both ways, indexes) and `query`. Pick the database with
+  `--connection <name|id>` or `--url`, and the schema with `--schema`.
+- **Reads are read-only by construction.** Every query runs in a `READ ONLY`
+  transaction that is always rolled back, after a check that allows one
+  `SELECT`/`WITH`/`EXPLAIN`/`SHOW`/`VALUES`/`TABLE` statement and rejects
+  side-effecting functions. 15-second timeout, at most 1,000 rows.
+  Credential-like columns and the AI-mode redaction list come back as
+  `[redacted]`. Every call is logged (`pglens logs`).
+- **Approve-before-write.** `propose_write` (SQL + reason) queues a change on
+  the new **Agent requests** page, with a pending count in the sidebar. Approve
+  runs all of it in one transaction on the saved connection; a failure rolls it
+  all back. Reject sends the agent an optional note. `proposal_status` follows
+  a proposal after the 45-second wait in `propose_write`.
+
+### Fixed
+
+- postgres.js printed a deprecation warning for the `timeout` pool option on
+  every connection. The option is gone; it only duplicated `idle_timeout`.
+
 ## [3.7.0] - 2026-10-27
 
 Self-hosting. Run pglens on your own server and open it on a subdomain such as
@@ -761,7 +789,8 @@ migration 301-redirects to `/` so existing bookmarks keep working.
 - SQL injection prevention via table name sanitization
 - Input validation for pagination parameters
 
-[Unreleased]: https://github.com/tsvillain/pglens/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/tsvillain/pglens/compare/v3.8.0...HEAD
+[3.8.0]: https://github.com/tsvillain/pglens/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/tsvillain/pglens/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/tsvillain/pglens/compare/v3.5.1...v3.6.0
 [3.5.1]: https://github.com/tsvillain/pglens/compare/v3.5.0...v3.5.1
