@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-05
+
+### Fixed
+
+- Agents can propose `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
+  `REINDEX CONCURRENTLY` and `VACUUM`. Postgres refuses these inside a
+  transaction, so approving one failed. A proposal that is one such statement
+  now runs outside a transaction; mixing one with other statements is refused
+  when the agent proposes it.
+
+### Changed
+
+- npm description and keywords lead with coding agents, and `package.json`
+  carries `mcpName` so pglens can be listed on the official MCP registry.
+
 ## [3.8.0] - 2026-12-05
 
 Coding agents. Give Claude Code, Cursor, Codex or any MCP client read-only

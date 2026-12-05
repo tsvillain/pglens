@@ -12,7 +12,7 @@ const { z } = require('zod');
 
 const {
   getPool, createPool, closePool, checkConnection, getConnections,
-  getConnectionSchema, updateConnectionSchema, updateConnection,
+  getConnectionSchema, updateConnectionSchema, updateConnection, reserveConnection,
 } = require('../db/connection');
 const { quoteIdent, quoteQualifiedIdent } = require('../db/identifier');
 const { buildWhere } = require('../db/filter');
@@ -23,7 +23,7 @@ const { buildUpdateRow } = require('../db/update');
 const { buildInsertRow } = require('../db/insert');
 const { EXPORT_FORMATS, FORMAT_META, createSerializer, sqlLiteral } = require('../db/export');
 const { IMPORT_MODES, buildImportStatement, batchSizeFor } = require('../db/import');
-const { splitStatements } = require('../db/statements');
+const { splitStatements, needsNoTransaction } = require('../db/statements');
 const { extractExplainTiming } = require('../db/explain');
 const operations = require('../db/operations');
 const slowQueries = require('../db/slowQueries');
@@ -1743,6 +1743,19 @@ const AiConfigBody = z.object({
 });
 
 // ---- Agent write proposals --------------------------------------------------
+
+async function runOutsideTransaction(p, stmt) {
+  const conn = await reserveConnection(p.connectionId);
+  try {
+    await conn.query(`SET search_path TO ${quoteIdent(p.schema || 'public')}, public`);
+    const r = await conn.query(stmt);
+    return [{ command: r.command || null, rowCount: r.rowCount ?? 0 }];
+  } finally {
+    // The backend goes back to the pool: don't leave the agent's search_path on it.
+    try { await conn.query('RESET search_path'); } catch { /* connection already gone */ }
+    conn.release();
+  }
+}
 //
 // `pglens mcp` queues writes from coding agents as files (src/db/proposals.js).
 // Nothing runs until the user approves one here; then the server runs all of
@@ -1769,15 +1782,19 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
 
   const statements = splitStatements(p.sql);
   try {
-    const results = await pool.transaction(async (tx) => {
-      await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
-      const out = [];
-      for (const stmt of statements) {
-        const r = await tx.query(stmt);
-        out.push({ command: r.command || null, rowCount: r.rowCount ?? 0 });
-      }
-      return out;
-    });
+    // CREATE INDEX CONCURRENTLY and the like can't run in a transaction; propose_write
+    // only accepts them as the proposal's single statement.
+    const results = statements.length === 1 && needsNoTransaction(statements[0])
+      ? await runOutsideTransaction(p, statements[0])
+      : await pool.transaction(async (tx) => {
+        await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
+        const out = [];
+        for (const stmt of statements) {
+          const r = await tx.query(stmt);
+          out.push({ command: r.command || null, rowCount: r.rowCount ?? 0 });
+        }
+        return out;
+      });
     const done = proposals.transition(p.id, 'running', { status: 'applied', results, finishedAt: new Date().toISOString() });
     logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
     res.json({ proposal: done.proposal });
