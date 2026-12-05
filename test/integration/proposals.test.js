@@ -112,6 +112,21 @@ test('approved proposal runs in the agent schema and the agent sees row counts',
   assert.deepEqual(rows.map((r) => r.name), ['A', 'B', 'C']);
 });
 
+test('CREATE INDEX CONCURRENTLY runs alone, outside a transaction', async () => {
+  const [agent] = await Promise.all([
+    tool('propose_write', { sql: 'CREATE INDEX CONCURRENTLY items_name_idx ON items (name)', reason: 'Speed up name lookups' }),
+    decideNext('approve'),
+  ]);
+  assert.equal(agent.body.status, 'applied');
+  assert.deepEqual(agent.body.results, [{ command: 'CREATE INDEX', rowCount: 0 }]);
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_indexes WHERE schemaname = 'prop_t' AND indexname = 'items_name_idx'`;
+  assert.equal(n, 1);
+
+  const mixed = await tool('propose_write', { sql: 'DROP INDEX CONCURRENTLY items_name_idx; VACUUM items', reason: 'Clean up' });
+  assert.equal(mixed.isError, true);
+  assert.match(mixed.text, /on its own/);
+});
+
 test('a failing statement rolls back the whole proposal', async () => {
   const [agent] = await Promise.all([
     tool('propose_write', { sql: "INSERT INTO items (name) VALUES ('d'); INSERT INTO items (name) VALUES (NULL)", reason: 'Two inserts' }),
