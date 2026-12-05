@@ -161,4 +161,12 @@ function splitStatements(sql) {
   return out;
 }
 
-module.exports = { splitStatements };
+// Statements Postgres refuses inside a transaction block ("cannot run inside a
+// transaction block"). Leading comments are skipped.
+const NO_TRANSACTION = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:(?:CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX\s+CONCURRENTLY|REINDEX\b[^;]*\bCONCURRENTLY|ALTER\s+TABLE\b[^;]*\bDETACH\s+PARTITION\b[^;]*\bCONCURRENTLY|VACUUM\b|(?:CREATE|DROP)\s+DATABASE\b|(?:CREATE|DROP)\s+TABLESPACE\b|ALTER\s+SYSTEM\b)/i;
+
+function needsNoTransaction(stmt) {
+  return NO_TRANSACTION.test(stmt);
+}
+
+module.exports = { splitStatements, needsNoTransaction };

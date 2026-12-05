@@ -110,3 +110,21 @@ test('does not treat positional parameters as dollar-quotes', () => {
     ['SELECT $1', 'SELECT $2'],
   );
 });
+
+test('needsNoTransaction flags statements Postgres refuses in a transaction', () => {
+  const { needsNoTransaction } = require('../../src/db/statements');
+  for (const s of [
+    'CREATE INDEX CONCURRENTLY i ON t (a)',
+    'create unique index concurrently i on t (a)',
+    '-- add index\nDROP INDEX CONCURRENTLY i',
+    '/* x */ REINDEX INDEX CONCURRENTLY i',
+    'VACUUM ANALYZE t',
+    'ALTER TABLE p DETACH PARTITION c CONCURRENTLY',
+  ]) assert.equal(needsNoTransaction(s), true, s);
+  for (const s of [
+    'CREATE INDEX i ON t (a)',
+    'DROP INDEX i',
+    'REFRESH MATERIALIZED VIEW CONCURRENTLY mv',
+    "INSERT INTO notes (body) VALUES ('VACUUM later')",
+  ]) assert.equal(needsNoTransaction(s), false, s);
+});

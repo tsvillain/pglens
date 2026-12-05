@@ -23,7 +23,7 @@
 const readline = require('readline');
 const logger = require('./log');
 const { quoteIdent } = require('./db/identifier');
-const { splitStatements } = require('./db/statements');
+const { splitStatements, needsNoTransaction } = require('./db/statements');
 const { isReadOnly, compileRedactRules, getConfig } = require('./ai/assistant');
 const proposals = require('./db/proposals');
 
@@ -129,6 +129,8 @@ TOOLS.push(
     description:
       'Propose a change (INSERT, UPDATE, DELETE, DDL, a migration). It does NOT run now: the user reviews the SQL '
       + 'in pglens and approves or rejects it. Approved SQL runs as one transaction, all or nothing. '
+      + 'A statement that cannot run in a transaction (CREATE/DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY, VACUUM) '
+      + 'must be proposed alone; it then runs outside a transaction. '
       + `Waits up to ${PROPOSAL_WAIT_MS / 1000}s for the decision; if still pending, returns the id for proposal_status. `
       + 'Give a reason the user can judge the change by.',
     inputSchema: {
@@ -246,7 +248,14 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
           + 'Show the SQL to the user to run themselves.',
         );
       }
-      if (!splitStatements(text || '').length) throw new ToolError('`sql` is required.');
+      const stmts = splitStatements(text || '');
+      if (!stmts.length) throw new ToolError('`sql` is required.');
+      if (stmts.length > 1 && stmts.some(needsNoTransaction)) {
+        throw new ToolError(
+          'CONCURRENTLY, VACUUM and similar statements cannot run inside a transaction. '
+          + 'Propose each one on its own, in a separate propose_write call.',
+        );
+      }
       let p;
       try {
         p = proposals.create({ connectionId, connectionName: label, schema, sql: text, reason });
