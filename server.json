@@ -1,0 +1,37 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.tsvillain/pglens",
+  "title": "pglens",
+  "description": "Read-only Postgres for coding agents. Writes wait in a queue until you approve them.",
+  "websiteUrl": "https://pglens.org",
+  "repository": {
+    "url": "https://github.com/tsvillain/pglens",
+    "source": "github"
+  },
+  "version": "3.8.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "pglens",
+      "version": "3.8.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "valueHint": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--connection",
+          "isRequired": true,
+          "description": "Name of a connection saved in the pglens UI. The agent never sees its password.",
+          "placeholder": "mydb"
+        }
+      ]
+    }
+  ]
+}
