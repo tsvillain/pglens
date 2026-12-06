@@ -243,33 +243,44 @@ function StatementsTable({ statements }: { statements: SlowStatement[] }) {
       </p>
     )
   }
+  const hiddenCount = statements.filter((s) => s.hidden).length
   return (
-    <div className="overflow-hidden rounded-lg border border-border">
-      <table className="w-full text-left text-xs">
-        <thead className="bg-card text-muted-foreground">
-          <tr className="border-b border-border">
-            <Th className="w-8" />
-            <Th>Query</Th>
-            <Th className="text-right">Calls</Th>
-            <Th className="text-right">Total</Th>
-            <Th className="text-right">Mean</Th>
-            <Th className="text-right" title="Estimated 95th percentile (mean + 1.64·stddev)">p95 est.</Th>
-            <Th className="text-right">Rows</Th>
-          </tr>
-        </thead>
-        <tbody>
-          {statements.map((s) => (
-            <StatementRow key={s.queryid} stmt={s} />
-          ))}
-        </tbody>
-      </table>
+    <div className="space-y-2">
+      {hiddenCount > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {hiddenCount === 1 ? '1 statement was' : `${hiddenCount} statements were`} run by other roles.
+          Postgres hides their text from this login; their timings still count. A role with{' '}
+          <code className="font-mono">pg_read_all_stats</code> can see them.
+        </p>
+      )}
+      <div className="overflow-hidden rounded-lg border border-border">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-card text-muted-foreground">
+            <tr className="border-b border-border">
+              <Th className="w-8" />
+              <Th>Query</Th>
+              <Th className="text-right">Calls</Th>
+              <Th className="text-right">Total</Th>
+              <Th className="text-right">Mean</Th>
+              <Th className="text-right" title="Estimated 95th percentile (mean + 1.64·stddev)">p95 est.</Th>
+              <Th className="text-right">Rows</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {statements.map((s, i) => (
+              // Hidden statements share a null queryid, so they fall back to their position.
+              <StatementRow key={s.queryid ?? `hidden-${i}`} stmt={s} />
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }
 
 function StatementRow({ stmt }: { stmt: SlowStatement }) {
   const [open, setOpen] = useState(false)
-  const query = stmt.query?.trim() || '—'
+  const query = stmt.hidden ? HIDDEN_LABEL : stmt.query?.trim() || '—'
   return (
     <>
       <tr
@@ -280,7 +291,12 @@ function StatementRow({ stmt }: { stmt: SlowStatement }) {
           {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </Td>
         <Td className="max-w-0">
-          <code className="block truncate font-mono text-[11px]" title={query}>{query}</code>
+          <code
+            className={`block truncate font-mono text-[11px] ${stmt.hidden ? 'italic text-muted-foreground' : ''}`}
+            title={query}
+          >
+            {query}
+          </code>
         </Td>
         <Td className="whitespace-nowrap text-right tabular-nums">{formatCount(stmt.calls)}</Td>
         <Td className="whitespace-nowrap text-right tabular-nums font-medium">{formatMs(stmt.total_exec_time)}</Td>
@@ -328,7 +344,7 @@ function Drilldown({ stmt }: { stmt: SlowStatement }) {
   return (
     <div className="space-y-3">
       <code className="block max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-background px-3 py-2 font-mono text-[11px]">
-        {query || '—'}
+        {stmt.hidden ? HIDDEN_LABEL : query || '—'}
       </code>
 
       <div className="grid grid-cols-2 gap-x-8 gap-y-3 sm:grid-cols-4">
@@ -382,6 +398,9 @@ function Drilldown({ stmt }: { stmt: SlowStatement }) {
     </div>
   )
 }
+
+// Shown in place of a statement's text when Postgres hides it from this login.
+const HIDDEN_LABEL = 'Hidden: run by another role'
 
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
