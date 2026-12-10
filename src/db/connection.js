@@ -277,7 +277,9 @@ async function updateConnection(id, connectionString, sslMode, name, schema = 'p
   const sql = await openPool(meta, password, sslMode);
   // Tear down transaction sessions on the old backend before swapping pools.
   await notifyClosing(id);
-  await existing.pool.end();
+  if (existing.pool) {
+    await existing.pool.end();
+  }
 
   const finalName = name || meta.database || existing.name;
   connections.set(id, { pool: sql, name: finalName, meta, sslMode, schema: schema || 'public' });
@@ -289,13 +291,13 @@ async function updateConnection(id, connectionString, sslMode, name, schema = 'p
 
 function checkConnection(connectionId) {
   const conn = connections.get(connectionId);
-  if (!conn) return Promise.resolve(false);
+  if (!conn || !conn.pool) return Promise.resolve(false);
   return conn.pool`SELECT 1`.then(() => true).catch(() => false);
 }
 
 function getPool(connectionId) {
   const conn = connections.get(connectionId);
-  return conn ? createPoolWrapper(conn.pool) : null;
+  return conn && conn.pool ? createPoolWrapper(conn.pool) : null;
 }
 
 /**
@@ -308,7 +310,7 @@ function getPool(connectionId) {
  */
 async function reserveConnection(connectionId) {
   const conn = connections.get(connectionId);
-  if (!conn) return null;
+  if (!conn || !conn.pool) return null;
   const reserved = await conn.pool.reserve();
   return {
     query: async (queryText, params) => {
@@ -333,6 +335,8 @@ async function getConnections() {
       connectionString: maskedConnectionUrl({ ...conn.meta, password: true }),
       sslMode: conn.sslMode,
       schema: conn.schema || 'public',
+      status: conn.status || (conn.pool ? 'connected' : 'disconnected'),
+      lastError: conn.lastError || null,
     });
   }
   // Connections from a registered external source (extensions/connectionSource.js).
@@ -347,14 +351,16 @@ async function closePool(connectionId) {
     if (conn) {
       // Roll back + release any reserved backends first, or pool.end() blocks.
       await notifyClosing(connectionId);
-      await conn.pool.end();
+      if (conn.pool) {
+        await conn.pool.end();
+      }
       connections.delete(connectionId);
       await deletePassword(connectionId);
       saveConnectionsToFile();
     }
   } else {
     await notifyClosing(null);
-    await Promise.all([...connections.values()].map(c => c.pool.end()));
+    await Promise.all([...connections.values()].filter((c) => c.pool).map((c) => c.pool.end()));
     connections.clear();
   }
 }
@@ -441,9 +447,20 @@ async function restoreConnections() {
         meta: rec.meta,
         sslMode: rec.sslMode,
         schema: rec.schema || 'public',
+        status: 'connected',
+        lastError: null,
       });
       logger.info({ id: rec.id, name: rec.name }, 'restored connection');
     } catch (err) {
+      connections.set(rec.id, {
+        pool: null,
+        name: rec.name,
+        meta: rec.meta,
+        sslMode: rec.sslMode,
+        schema: rec.schema || 'public',
+        status: 'disconnected',
+        lastError: err.message,
+      });
       logger.error({ id: rec.id, name: rec.name, err: err.message }, 'restore failed');
     }
   }
