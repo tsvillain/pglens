@@ -128,3 +128,17 @@ test('needsNoTransaction flags statements Postgres refuses in a transaction', ()
     "INSERT INTO notes (body) VALUES ('VACUUM later')",
   ]) assert.equal(needsNoTransaction(s), false, s);
 });
+
+test('controlsTransaction flags statements that open or end a transaction', () => {
+  const { controlsTransaction } = require('../../src/db/statements');
+  for (const s of [
+    'COMMIT', 'commit work', 'END', 'BEGIN', 'START TRANSACTION', 'ROLLBACK', 'ABORT',
+    "PREPARE TRANSACTION 'x'", 'SAVEPOINT s', 'RELEASE SAVEPOINT s', '-- note\nCOMMIT', '/* x */ END',
+  ]) assert.equal(controlsTransaction(s), true, s);
+  for (const s of [
+    'DELETE FROM t',
+    "INSERT INTO notes (body) VALUES ('COMMIT')",
+    'UPDATE ending SET x = 1',
+    'CALL begin_import()',
+  ]) assert.equal(controlsTransaction(s), false, s);
+});

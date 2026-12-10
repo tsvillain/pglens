@@ -90,6 +90,13 @@ test('propose_write queues a pending file and returns pending after the wait', a
   assert.deepEqual(status, { id: body.id, status: 'rejected', note: 'no' });
 });
 
+test('propose_write refuses SQL that controls its own transaction', async () => {
+  const tools = createTools({ sql: fakeSql(), schema: 'app', connectionId: 'c1', label: 'db', waitMs: 10 });
+  const res = await call(tools, 'propose_write', { sql: 'COMMIT; DELETE FROM users', reason: 'x' });
+  assert.equal(res.result.isError, true);
+  assert.match(res.result.content[0].text, /one transaction/);
+});
+
 test('proposals.get ignores ids that are not uuids (no path traversal)', () => {
   const proposals = require('../../src/db/proposals');
   assert.equal(proposals.get('../connections'), null);

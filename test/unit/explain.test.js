@@ -48,3 +48,20 @@ test('empty or malformed input is safe', () => {
     });
   }
 });
+
+test('estimateWriteRows reads the rows a write consumes from its ModifyTable node', () => {
+  const { estimateWriteRows } = require('../../src/db/explain');
+  const plan = (root) => [{ 'QUERY PLAN': [{ Plan: root }] }];
+  const update = {
+    'Node Type': 'ModifyTable', Operation: 'Update', 'Relation Name': 'orders', 'Plan Rows': 0,
+    Plans: [{ 'Node Type': 'Seq Scan', 'Plan Rows': 42 }],
+  };
+  assert.deepEqual(estimateWriteRows(plan(update)), { command: 'UPDATE', table: 'orders', rows: 42 });
+  // A write inside WITH sits below the top node.
+  assert.deepEqual(
+    estimateWriteRows(plan({ 'Node Type': 'CTE Scan', 'Plan Rows': 1, Plans: [update] })),
+    { command: 'UPDATE', table: 'orders', rows: 42 },
+  );
+  assert.equal(estimateWriteRows(plan({ 'Node Type': 'Seq Scan', 'Plan Rows': 5 })), null);
+  assert.equal(estimateWriteRows([]), null);
+});

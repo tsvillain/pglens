@@ -32,4 +32,28 @@ function extractExplainTiming(planRows) {
   };
 }
 
-module.exports = { extractExplainTiming };
+/**
+ * Planner estimate of the rows a write touches, from `EXPLAIN (FORMAT JSON)`
+ * of an INSERT/UPDATE/DELETE/MERGE (also inside a WITH). The ModifyTable
+ * node itself reports 0 rows unless there is RETURNING; the rows it consumes
+ * come from its first child. Returns null when the plan has no write.
+ */
+function estimateWriteRows(planRows) {
+  const { plan } = extractExplainTiming(planRows);
+  const stack = plan?.Plan ? [plan.Plan] : [];
+  while (stack.length) {
+    const node = stack.shift();
+    if (node['Node Type'] === 'ModifyTable') {
+      const input = node.Plans?.[0]?.['Plan Rows'];
+      return {
+        command: String(node.Operation || 'write').toUpperCase(),
+        table: node['Relation Name'] || null,
+        rows: typeof input === 'number' ? input : null,
+      };
+    }
+    stack.push(...(node.Plans || []));
+  }
+  return null;
+}
+
+module.exports = { extractExplainTiming, estimateWriteRows };
