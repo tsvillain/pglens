@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The slow query view no longer fails with "Expected string, received null"
+  when the login lacks `pg_read_all_stats`. Postgres returns other roles'
+  statements with a null `queryid` and hidden text; those rows now show as
+  "Hidden: run by another role" with their timings, and a note above the
+  table says how many there are. Explain and Copy stay off for them.
+
 ## [3.8.1] - 2026-12-05
 
 ### Fixed

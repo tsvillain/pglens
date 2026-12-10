@@ -94,6 +94,12 @@ async function checkStatus(pool) {
  * counters are cast to text so large values survive JSON without precision
  * loss; the float8 `*_exec_time` columns come back as numbers. Each row gets a
  * derived `p95_exec_time_est` (see estimateP95).
+ *
+ * Without superuser or pg_read_all_stats, Postgres still returns other roles'
+ * statements but with a NULL queryid and the placeholder text
+ * '<insufficient privilege>'. Those rows are kept, because their timings are
+ * real load on the server, and flagged `hidden` with `query: null` so the
+ * client never offers to EXPLAIN or copy the placeholder.
  */
 async function topStatements(pool, sort, limit) {
   const col = sortColumn(sort);
@@ -121,10 +127,15 @@ async function topStatements(pool, sort, limit) {
       LIMIT $1`,
     [rowLimit(limit)],
   );
-  return rows.map((r) => ({
-    ...r,
-    p95_exec_time_est: estimateP95(r.mean_exec_time, r.stddev_exec_time, r.max_exec_time),
-  }));
+  return rows.map((r) => {
+    const hidden = r.queryid == null;
+    return {
+      ...r,
+      query: hidden ? null : r.query,
+      hidden,
+      p95_exec_time_est: estimateP95(r.mean_exec_time, r.stddev_exec_time, r.max_exec_time),
+    };
+  });
 }
 
 /**

@@ -1086,8 +1086,11 @@ export function terminateBackend(connectionId: string, pid: number) {
 // arrive as strings; the float8 `*_exec_time` values (milliseconds) arrive as
 // numbers. `p95_exec_time_est` is derived server-side (mean + 1.6449·stddev,
 // clamped) since pg_stat_statements stores no true percentiles.
+// `queryid` is null and `hidden` true for a statement run by another role when
+// this login lacks pg_read_all_stats: its timings are known, its text is not.
 const SlowStatementSchema = z.object({
-  queryid: z.string(),
+  queryid: z.string().nullable(),
+  hidden: z.boolean().optional(),
   query: z.string().nullable(),
   calls: Numeric,
   total_exec_time: Numeric,
