@@ -1820,6 +1820,8 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
 // database as it is now, before the proposal's earlier statements ran.
 const LEADING_COMMENTS = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/;
 const WRITE_START = /^(?:INSERT|UPDATE|DELETE|MERGE|WITH)\b/i;
+// ponytail: a SELECT calling a side-effecting function (set_config, DDL wrappers) slips past this.
+const READ_START = /^(?:SELECT|VALUES|TABLE|SHOW)\b/i;
 const unplanned = (stmt) => {
   const command = stmt.replace(LEADING_COMMENTS, '').split(/\s+/).slice(0, 2).join(' ').toUpperCase();
   return { command, table: null, rows: null };
@@ -1847,15 +1849,19 @@ router.post('/agent-proposals/:id/preview', validate({ params: ProposalIdParam }
       await tx.query("SET LOCAL lock_timeout = '1s'");
       let schemaChangedFirst = false;
       for (const [i, stmt] of statements.entries()) {
-        if (!WRITE_START.test(stmt.replace(LEADING_COMMENTS, ''))) {
+        const body = stmt.replace(LEADING_COMMENTS, '');
+        if (!WRITE_START.test(body)) {
           estimates.push(unplanned(stmt));
-          schemaChangedFirst = true;
+          // Reads can't change what a later write plans against; DDL, SET,
+          // GRANT and the rest can.
+          if (!READ_START.test(body)) schemaChangedFirst = true;
           continue;
         }
         try {
           const r = await tx.query(`EXPLAIN (FORMAT JSON) ${stmt}`);
-          const est = estimateWriteRows(r.rows);
-          if (est) estimates.push(est);
+          // A WITH … SELECT has no write node: still list it, so there is
+          // one estimate per statement.
+          estimates.push(estimateWriteRows(r.rows) || { command: 'SELECT', table: null, rows: null });
         } catch (err) {
           // Connection trouble or a killed session, not the SQL.
           if (!err.severity || err.severity === 'FATAL' || err.severity === 'PANIC') throw err;

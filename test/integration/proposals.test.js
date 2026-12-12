@@ -179,6 +179,18 @@ test('preview reports what the planner rejects', async () => {
   assert.match(body.error, /column "nope"/);
 });
 
+test('a read before a write does not hide the write\'s planner error', async () => {
+  const { body } = await previewFile('SELECT 1; UPDATE items SET nope = 1');
+  assert.equal(body.estimates, null);
+  assert.match(body.error, /statement 2: .*column "nope"/);
+});
+
+test('preview lists a read-only WITH so estimates stay one per statement', async () => {
+  const { body } = await previewFile("WITH x AS (SELECT 1) SELECT * FROM x; DELETE FROM items WHERE name = 'A'");
+  assert.equal(body.error, null);
+  assert.deepEqual(body.estimates.map((e) => e.command), ['SELECT', 'DELETE']);
+});
+
 test('preview gives no estimate for DDL or writes that depend on it', async () => {
   const { status, body } = await previewFile('CREATE TABLE fresh (a int); INSERT INTO fresh VALUES (1)');
   assert.equal(status, 200);
