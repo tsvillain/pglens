@@ -35,7 +35,7 @@ const { loadOrCreateToken } = require('../../src/auth');
 
 const BIN = path.join(__dirname, '..', '..', 'bin', 'pglens');
 const sql = postgres(DB_URL, { onnotice: () => {} });
-let baseUrl, jar, child, nextId = 1;
+let baseUrl, jar, child, connectionId, nextId = 1;
 const waiting = new Map();
 
 const http = (p, init = {}) =>
@@ -80,6 +80,7 @@ test.before(async () => {
     body: JSON.stringify({ url: DB_URL, sslMode: 'disable', name: 'agent-db', schema: 'prop_t' }),
   });
   assert.equal(conn.status, 200);
+  connectionId = (await conn.json()).connectionId;
 
   child = spawn(process.execPath, [BIN, 'mcp', '--connection', 'agent-db', '--schema', 'prop_t'], {
     env: process.env,
@@ -136,6 +137,81 @@ test('a failing statement rolls back the whole proposal', async () => {
   assert.match(agent.body.error, /null value/);
   const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.items`;
   assert.equal(n, 3);
+});
+
+// Queued straight to the file, so each test controls the SQL exactly.
+async function previewFile(sqlText) {
+  const proposals = require('../../src/db/proposals');
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: sqlText, reason: 'test' });
+  const res = await http(`/api/agent-proposals/${p.id}/preview`, { method: 'POST', body: '{}' });
+  const body = await res.json();
+  proposals.transition(p.id, 'pending', { status: 'rejected' });
+  return { status: res.status, body };
+}
+
+const names = async () => (await sql`SELECT name FROM prop_t.items ORDER BY id`).map((r) => r.name);
+
+test('preview returns planner row estimates and changes nothing', async () => {
+  await sql`ANALYZE prop_t.items`;
+  const { status, body } = await previewFile("DELETE FROM items WHERE name <> 'A'; UPDATE items SET name = 'z'");
+  assert.equal(status, 200);
+  assert.equal(body.error, null);
+  assert.deepEqual(body.estimates.map((e) => [e.command, e.table]), [['DELETE', 'items'], ['UPDATE', 'items']]);
+  assert.equal(body.estimates[1].rows, 3);
+  assert.deepEqual(await names(), ['A', 'B', 'C']);
+});
+
+test('preview never executes the SQL, side effects included', async () => {
+  const started = Date.now();
+  const { status, body } = await previewFile(
+    "DELETE FROM items WHERE pg_terminate_backend(pg_backend_pid()); INSERT INTO items (name) SELECT pg_sleep(10)::text",
+  );
+  assert.equal(status, 200); // a terminated session would have been a 500
+  assert.deepEqual(body.estimates.map((e) => e.command), ['DELETE', 'INSERT']);
+  assert.ok(Date.now() - started < 3000);
+  assert.deepEqual(await names(), ['A', 'B', 'C']);
+});
+
+test('preview reports what the planner rejects', async () => {
+  const { status, body } = await previewFile('UPDATE items SET nope = 1');
+  assert.equal(status, 200);
+  assert.equal(body.estimates, null);
+  assert.match(body.error, /column "nope"/);
+});
+
+test('a read before a write does not hide the write\'s planner error', async () => {
+  const { body } = await previewFile('SELECT 1; UPDATE items SET nope = 1');
+  assert.equal(body.estimates, null);
+  assert.match(body.error, /statement 2: .*column "nope"/);
+});
+
+test('preview lists a read-only WITH so estimates stay one per statement', async () => {
+  const { body } = await previewFile("WITH x AS (SELECT 1) SELECT * FROM x; DELETE FROM items WHERE name = 'A'");
+  assert.equal(body.error, null);
+  assert.deepEqual(body.estimates.map((e) => e.command), ['SELECT', 'DELETE']);
+});
+
+test('preview gives no estimate for DDL or writes that depend on it', async () => {
+  const { status, body } = await previewFile('CREATE TABLE fresh (a int); INSERT INTO fresh VALUES (1)');
+  assert.equal(status, 200);
+  assert.equal(body.error, null);
+  assert.deepEqual(body.estimates, [
+    { command: 'CREATE TABLE', table: null, rows: null },
+    { command: 'INSERT INTO', table: null, rows: null },
+  ]);
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'prop_t' AND tablename = 'fresh'`;
+  assert.equal(n, 0);
+});
+
+test('approve refuses SQL that ends the transaction itself', async () => {
+  const proposals = require('../../src/db/proposals');
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: 'DELETE FROM items; COMMIT; INSERT INTO items (name) VALUES (NULL)', reason: 'test' });
+  const res = await http(`/api/agent-proposals/${p.id}/approve`, { method: 'POST', body: '{}' });
+  assert.equal(res.status, 400);
+  assert.equal(proposals.get(p.id).status, 'pending');
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.items`;
+  assert.equal(n, 3);
+  proposals.transition(p.id, 'pending', { status: 'rejected' });
 });
 
 test('rejected proposal returns the note and runs nothing', async () => {

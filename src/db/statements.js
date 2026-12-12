@@ -169,4 +169,12 @@ function needsNoTransaction(stmt) {
   return NO_TRANSACTION.test(stmt);
 }
 
-module.exports = { splitStatements, needsNoTransaction };
+// Statements that open, end or split a transaction themselves. Inside a
+// proposal they would break its all-or-nothing run (and a preview's rollback).
+const TRANSACTION_CONTROL = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|PREPARE\s+TRANSACTION|SAVEPOINT|RELEASE)\b/i;
+
+function controlsTransaction(stmt) {
+  return TRANSACTION_CONTROL.test(stmt);
+}
+
+module.exports = { splitStatements, needsNoTransaction, controlsTransaction };

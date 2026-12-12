@@ -23,7 +23,7 @@
 const readline = require('readline');
 const logger = require('./log');
 const { quoteIdent } = require('./db/identifier');
-const { splitStatements, needsNoTransaction } = require('./db/statements');
+const { splitStatements, needsNoTransaction, controlsTransaction } = require('./db/statements');
 const { isReadOnly, compileRedactRules, getConfig } = require('./ai/assistant');
 const proposals = require('./db/proposals');
 
@@ -250,6 +250,11 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
       }
       const stmts = splitStatements(text || '');
       if (!stmts.length) throw new ToolError('`sql` is required.');
+      if (stmts.some(controlsTransaction)) {
+        throw new ToolError(
+          'Leave out BEGIN, COMMIT, ROLLBACK, SAVEPOINT and similar: pglens runs the whole proposal in one transaction.',
+        );
+      }
       if (stmts.length > 1 && stmts.some(needsNoTransaction)) {
         throw new ToolError(
           'CONCURRENTLY, VACUUM and similar statements cannot run inside a transaction. '

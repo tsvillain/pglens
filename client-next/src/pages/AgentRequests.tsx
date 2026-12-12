@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Bot, Check, RefreshCw, X } from 'lucide-react'
+import { AlertTriangle, Bot, Check, Eye, RefreshCw, X } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/CopyButton'
 import { Loading, Spinner } from '@/components/ui/spinner'
 import {
-  approveAgentProposal, listAgentProposals, rejectAgentProposal, type AgentProposal,
+  approveAgentProposal, listAgentProposals, previewAgentProposal, rejectAgentProposal, type AgentProposal, type RowEstimate,
 } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
@@ -44,6 +44,15 @@ function Sql({ sql }: { sql: string }) {
   )
 }
 
+function summarize(results: { command: string | null; rowCount: number }[]) {
+  return results.map((r) => `${r.command ?? 'statement'} ${r.rowCount}`).join(' · ')
+}
+
+function estimateText(e: RowEstimate) {
+  if (e.rows === null) return `${e.command}: no estimate`
+  return `${e.command} ~${e.rows.toLocaleString()} ${e.rows === 1 ? 'row' : 'rows'}${e.table ? ` in ${e.table}` : ''}`
+}
+
 function Where({ p }: { p: AgentProposal }) {
   return (
     <span className="text-xs text-muted-foreground">
@@ -60,8 +69,9 @@ function PendingCard({ p }: { p: AgentProposal }) {
 
   const approve = useMutation({ mutationFn: () => approveAgentProposal(p.id), onSettled: refresh })
   const reject = useMutation({ mutationFn: () => rejectAgentProposal(p.id, note), onSettled: refresh })
-  const busy = approve.isPending || reject.isPending || p.status === 'running'
-  const error = approve.error ?? reject.error
+  const preview = useMutation({ mutationFn: () => previewAgentProposal(p.id) })
+  const busy = approve.isPending || reject.isPending || preview.isPending || p.status === 'running'
+  const error = approve.error ?? reject.error ?? preview.error
 
   return (
     <li className="space-y-3 rounded-lg border border-border p-4">
@@ -81,6 +91,16 @@ function PendingCard({ p }: { p: AgentProposal }) {
       )}
 
       <Sql sql={p.sql} />
+
+      {preview.data && (
+        <p className="text-xs text-muted-foreground">
+          {preview.data.error
+            ? <span className="text-destructive">Planner error: {preview.data.error}</span>
+            : preview.data.estimates?.length
+              ? `Planner estimate: ${preview.data.estimates.map(estimateText).join(' · ')}. An estimate, not a count.`
+              : 'Nothing to estimate.'}
+        </p>
+      )}
 
       {error && (
         <p className="text-xs text-destructive">
@@ -114,6 +134,16 @@ function PendingCard({ p }: { p: AgentProposal }) {
             {approve.isPending ? <Spinner aria-label="Running" /> : <Check className="h-3.5 w-3.5" />}
             Approve and run
           </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => preview.mutate()}
+            title="Asks the query planner. Runs nothing."
+          >
+            {preview.isPending ? <Spinner aria-label="Estimating" /> : <Eye className="h-3.5 w-3.5" />}
+            Estimate rows
+          </Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={() => setRejecting(true)}>
             Reject…
           </Button>
@@ -138,7 +168,7 @@ function HistoryRow({ p }: { p: AgentProposal }) {
         <Where p={p} />
       </div>
       <p className="text-xs text-muted-foreground">
-        {p.status === 'applied' && p.results?.map((r) => `${r.command ?? 'statement'} ${r.rowCount}`).join(' · ')}
+        {p.status === 'applied' && p.results && summarize(p.results)}
         {p.status === 'failed' && `Rolled back: ${p.error}`}
         {p.status === 'rejected' && (p.note ? `Note: ${p.note}` : 'No note')}
       </p>
