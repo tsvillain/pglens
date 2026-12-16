@@ -7,13 +7,13 @@
  * keychain keyed by connection id.
  */
 
-const fs = require('fs');
-const crypto = require('crypto');
-const postgres = require('postgres');
+const fs = require("fs");
+const crypto = require("crypto");
+const postgres = require("postgres");
 
-const logger = require('../log');
-const { quoteIdent } = require('./identifier');
-const { CONNECTIONS_FILE, ensureLayout } = require('../config/paths');
+const logger = require("../log");
+const { quoteIdent } = require("./identifier");
+const { CONNECTIONS_FILE, ensureLayout } = require("../config/paths");
 const {
   parseConnectionUrl,
   buildConnectionUrl,
@@ -21,9 +21,9 @@ const {
   setPassword,
   getPassword,
   deletePassword,
-} = require('./secrets');
-const { listExternalConnections } = require('../extensions/connectionSource');
-const { notify } = require('../extensions/syncAdapter');
+} = require("./secrets");
+const { listExternalConnections } = require("../extensions/connectionSource");
+const { notify } = require("../extensions/syncAdapter");
 
 // In-memory: id -> { pool, name, meta, sslMode, schema }
 //   meta = { protocol, username, host, port, database, params, password? (in mem only) }
@@ -46,7 +46,7 @@ async function notifyClosing(connectionId) {
     try {
       await fn(connectionId);
     } catch (err) {
-      logger.warn({ err: err.message }, 'pool-closing listener failed');
+      logger.warn({ err: err.message }, "pool-closing listener failed");
     }
   }
 }
@@ -55,7 +55,12 @@ function createPoolWrapper(sqlClient) {
   return {
     query: async (queryText, params) => {
       const result = await sqlClient.unsafe(queryText, params || []);
-      return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
+      return {
+        rows: result,
+        fields: result.columns || [],
+        rowCount: result.count,
+        command: result.command,
+      };
     },
     /**
      * Run a list of statements from one SQL script sequentially
@@ -74,7 +79,10 @@ function createPoolWrapper(sqlClient) {
         const results = [];
         for (let i = 0; i < statements.length; i++) {
           const started = Date.now();
-          const r = await reserved.unsafe(statements[i], i === 0 ? (params || []) : []);
+          const r = await reserved.unsafe(
+            statements[i],
+            i === 0 ? params || [] : []
+          );
           results.push({
             rows: r,
             fields: r.columns || [],
@@ -101,15 +109,19 @@ function createPoolWrapper(sqlClient) {
       const reserved = await sqlClient.reserve();
       try {
         await reserved.unsafe(`SET search_path TO ${quoteIdent(schema)}`);
-        await reserved.unsafe('BEGIN');
+        await reserved.unsafe("BEGIN");
         try {
           const result = await reserved.unsafe(
             `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
-            params || [],
+            params || []
           );
           return { rows: result };
         } finally {
-          try { await reserved.unsafe('ROLLBACK'); } catch { /* connection already gone */ }
+          try {
+            await reserved.unsafe("ROLLBACK");
+          } catch {
+            /* connection already gone */
+          }
         }
       } finally {
         reserved.release();
@@ -129,7 +141,7 @@ function createPoolWrapper(sqlClient) {
         await reserved.unsafe(`SET search_path TO ${quoteIdent(schema)}`);
         const result = await reserved.unsafe(
           `EXPLAIN (FORMAT JSON) ${queryText}`,
-          params || [],
+          params || []
         );
         return { rows: result };
       } finally {
@@ -157,7 +169,12 @@ function createPoolWrapper(sqlClient) {
         const tx = {
           query: async (queryText, params) => {
             const result = await sql.unsafe(queryText, params || []);
-            return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
+            return {
+              rows: result,
+              fields: result.columns || [],
+              rowCount: result.count,
+              command: result.command,
+            };
           },
         };
         return handler(tx);
@@ -168,20 +185,20 @@ function createPoolWrapper(sqlClient) {
 
 function getSslConfig(sslMode) {
   switch (sslMode?.toLowerCase()) {
-    case 'disable':
+    case "disable":
       return null;
     // `require` is treated as "must be encrypted AND the certificate must
     // verify". This is stricter than libpq (where `require` skips cert
     // checks) but matches user expectations: choosing `require` should not
     // silently accept a MITM cert. Self-signed/dev setups should use
     // `prefer` (best-effort, unverified) or `disable`.
-    case 'require':
-    case 'verify-ca':
-    case 'verify-full':
+    case "require":
+    case "verify-ca":
+    case "verify-full":
       return { rejectUnauthorized: true };
     // `prefer` (and the default) opportunistically encrypt without verifying
     // the certificate — keeps self-signed and dev databases working.
-    case 'prefer':
+    case "prefer":
     default:
       return { rejectUnauthorized: false };
   }
@@ -195,18 +212,27 @@ function poolConfig(sslMode) {
 }
 
 function getSslModeRecommendation(error, currentSslMode) {
-  const msg = (error.message || '').toLowerCase();
+  const msg = (error.message || "").toLowerCase();
   const code = error.code;
-  if (msg.includes('certificate') || msg.includes('self signed') || msg.includes('unable to verify') ||
-      code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' || code === 'SELF_SIGNED_CERT_IN_CHAIN') {
-    if (currentSslMode === 'verify-full' || currentSslMode === 'verify-ca' || currentSslMode === 'prefer') {
-      return 'require';
+  if (
+    msg.includes("certificate") ||
+    msg.includes("self signed") ||
+    msg.includes("unable to verify") ||
+    code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+    code === "SELF_SIGNED_CERT_IN_CHAIN"
+  ) {
+    if (
+      currentSslMode === "verify-full" ||
+      currentSslMode === "verify-ca" ||
+      currentSslMode === "prefer"
+    ) {
+      return "require";
     }
   }
-  if (msg.includes('hostname') || code === 'ERR_TLS_CERT_ALTNAME_INVALID') {
-    return currentSslMode === 'verify-full' ? 'verify-ca' : 'require';
+  if (msg.includes("hostname") || code === "ERR_TLS_CERT_ALTNAME_INVALID") {
+    return currentSslMode === "verify-full" ? "verify-ca" : "require";
   }
-  if (code === 'ECONNREFUSED' && currentSslMode === 'disable') return 'prefer';
+  if (code === "ECONNREFUSED" && currentSslMode === "disable") return "prefer";
   return null;
 }
 
@@ -220,82 +246,125 @@ async function openPool(meta, password, sslMode) {
   return sql;
 }
 
-async function createPool(connectionString, sslMode = 'prefer', customName = null, schema = 'public') {
+async function createPool(
+  connectionString,
+  sslMode = "prefer",
+  customName = null,
+  schema = "public"
+) {
   const meta = parseConnectionUrl(connectionString);
   if (!meta) {
-    throw new Error('Could not parse connection string');
+    throw new Error("Could not parse connection string");
   }
   const password = meta.password;
   delete meta.password;
 
   try {
     const sql = await openPool(meta, password, sslMode);
-    logger.info({ host: meta.host, database: meta.database }, 'connected');
+    logger.info({ host: meta.host, database: meta.database }, "connected");
 
     // Deduplicate against existing connections by (host, port, database, username).
     for (const [existingId, existingConn] of connections.entries()) {
       const m = existingConn.meta;
-      if (m.host === meta.host && m.port === meta.port &&
-          m.database === meta.database && m.username === meta.username) {
-        if (customName && customName !== existingConn.name) existingConn.name = customName;
-        sql.end();
+      if (
+        m.host === meta.host &&
+        m.port === meta.port &&
+        m.database === meta.database &&
+        m.username === meta.username
+      ) {
+        if (customName && customName !== existingConn.name)
+          existingConn.name = customName;
+        if (!existingConn.pool) {
+          existingConn.pool = sql;
+          existingConn.sslMode = sslMode;
+          existingConn.lastError = null;
+          existingConn.schema = schema || "public";
+          await setPassword(existingId, password);
+          saveConnectionsToFile();
+        } else {
+          await sql.end();
+        }
         return { id: existingId, name: existingConn.name, reused: true };
       }
     }
 
     const id = crypto.randomUUID();
-    const name = customName || meta.database || 'postgres';
-    connections.set(id, { pool: sql, name, meta, sslMode, schema: schema || 'public' });
+    const name = customName || meta.database || "postgres";
+    connections.set(id, {
+      pool: sql,
+      name,
+      meta,
+      sslMode,
+      schema: schema || "public",
+    });
 
     await setPassword(id, password);
     saveConnectionsToFile();
     return { id, name };
   } catch (err) {
-    logger.error({ err: err.message }, 'connect failed');
+    logger.error({ err: err.message }, "connect failed");
     const rec = getSslModeRecommendation(err, sslMode);
     if (rec) err.sslHint = `Try sslmode '${rec}'`;
     throw err;
   }
 }
 
-async function updateConnection(id, connectionString, sslMode, name, schema = 'public') {
+async function updateConnection(
+  id,
+  connectionString,
+  sslMode,
+  name,
+  schema = "public"
+) {
   const existing = connections.get(id);
-  if (!existing) throw new Error('Connection not found');
+  if (!existing) throw new Error("Connection not found");
 
   const meta = parseConnectionUrl(connectionString);
-  if (!meta) throw new Error('Could not parse connection string');
+  if (!meta) throw new Error("Could not parse connection string");
   let password = meta.password;
   delete meta.password;
 
   // "***" is the masked-password sentinel surfaced by maskedConnectionUrl().
   // When the client submits an unmodified URL/Params edit, swap it for the
   // real keychain entry so the connection re-opens successfully.
-  if (password === '***') {
+  if (password === "***") {
     password = await getPassword(id);
   }
 
   const sql = await openPool(meta, password, sslMode);
   // Tear down transaction sessions on the old backend before swapping pools.
   await notifyClosing(id);
-  await existing.pool.end();
+  if (existing.pool) {
+    await existing.pool.end();
+  }
 
   const finalName = name || meta.database || existing.name;
-  connections.set(id, { pool: sql, name: finalName, meta, sslMode, schema: schema || 'public' });
+  connections.set(id, {
+    pool: sql,
+    name: finalName,
+    meta,
+    sslMode,
+    schema: schema || "public",
+    lastError: null
+  });
   await setPassword(id, password);
   saveConnectionsToFile();
-  logger.info({ id, host: meta.host, database: meta.database }, 'connection updated');
+  logger.info(
+    { id, host: meta.host, database: meta.database },
+    "connection updated"
+  );
   return { id, name: finalName };
 }
 
 function checkConnection(connectionId) {
   const conn = connections.get(connectionId);
-  if (!conn) return Promise.resolve(false);
+  if (!conn || !conn.pool) return Promise.resolve(false);
   return conn.pool`SELECT 1`.then(() => true).catch(() => false);
 }
 
 function getPool(connectionId) {
   const conn = connections.get(connectionId);
-  return conn ? createPoolWrapper(conn.pool) : null;
+  return conn && conn.pool ? createPoolWrapper(conn.pool) : null;
 }
 
 /**
@@ -308,12 +377,17 @@ function getPool(connectionId) {
  */
 async function reserveConnection(connectionId) {
   const conn = connections.get(connectionId);
-  if (!conn) return null;
+  if (!conn || !conn.pool) return null;
   const reserved = await conn.pool.reserve();
   return {
     query: async (queryText, params) => {
       const result = await reserved.unsafe(queryText, params || []);
-      return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
+      return {
+        rows: result,
+        fields: result.columns || [],
+        rowCount: result.count,
+        command: result.command,
+      };
     },
     release: () => reserved.release(),
   };
@@ -332,7 +406,9 @@ async function getConnections() {
       // Masked URL — never expose the raw password.
       connectionString: maskedConnectionUrl({ ...conn.meta, password: true }),
       sslMode: conn.sslMode,
-      schema: conn.schema || 'public',
+      schema: conn.schema || "public",
+      status: conn.pool ? 'connected' : 'disconnected',
+      lastError: conn.lastError || null,
     });
   }
   // Connections from a registered external source (extensions/connectionSource.js).
@@ -347,14 +423,18 @@ async function closePool(connectionId) {
     if (conn) {
       // Roll back + release any reserved backends first, or pool.end() blocks.
       await notifyClosing(connectionId);
-      await conn.pool.end();
+      if (conn.pool) {
+        await conn.pool.end();
+      }
       connections.delete(connectionId);
       await deletePassword(connectionId);
       saveConnectionsToFile();
     }
   } else {
     await notifyClosing(null);
-    await Promise.all([...connections.values()].map(c => c.pool.end()));
+    await Promise.all(
+      [...connections.values()].filter((c) => c.pool).map((c) => c.pool.end())
+    );
     connections.clear();
   }
 }
@@ -369,23 +449,25 @@ function saveConnectionsToFile() {
         name: conn.name,
         meta: conn.meta,
         sslMode: conn.sslMode,
-        schema: conn.schema || 'public',
+        schema: conn.schema || "public",
       });
     }
-    fs.writeFileSync(CONNECTIONS_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
-    notify('connection', data);
+    fs.writeFileSync(CONNECTIONS_FILE, JSON.stringify(data, null, 2), {
+      mode: 0o600,
+    });
+    notify("connection", data);
   } catch (err) {
-    logger.error({ err: err.message }, 'failed to save connections file');
+    logger.error({ err: err.message }, "failed to save connections file");
   }
 }
 
 function loadConnectionsFromFile() {
   try {
     if (!fs.existsSync(CONNECTIONS_FILE)) return [];
-    const data = JSON.parse(fs.readFileSync(CONNECTIONS_FILE, 'utf8'));
+    const data = JSON.parse(fs.readFileSync(CONNECTIONS_FILE, "utf8"));
     return Array.isArray(data) ? data : [];
   } catch (err) {
-    logger.error({ err: err.message }, 'failed to load connections file');
+    logger.error({ err: err.message }, "failed to load connections file");
     return [];
   }
 }
@@ -397,7 +479,7 @@ function loadConnectionsFromFile() {
  */
 async function migrateLegacyRecord(rec) {
   if (rec.meta) return rec;
-  if (typeof rec.connectionString !== 'string') return null;
+  if (typeof rec.connectionString !== "string") return null;
   const meta = parseConnectionUrl(rec.connectionString);
   if (!meta) return null;
   const password = meta.password;
@@ -405,19 +487,28 @@ async function migrateLegacyRecord(rec) {
   if (password) {
     try {
       await setPassword(rec.id, password);
-      logger.info({ id: rec.id }, 'migrated password to keychain');
+      logger.info({ id: rec.id }, "migrated password to keychain");
     } catch (err) {
-      logger.warn({ id: rec.id, err: err.message }, 'keychain write failed during migration');
+      logger.warn(
+        { id: rec.id, err: err.message },
+        "keychain write failed during migration"
+      );
     }
   }
-  return { id: rec.id, name: rec.name, meta, sslMode: rec.sslMode, schema: rec.schema || 'public' };
+  return {
+    id: rec.id,
+    name: rec.name,
+    meta,
+    sslMode: rec.sslMode,
+    schema: rec.schema || "public",
+  };
 }
 
 async function restoreConnections() {
   const saved = loadConnectionsFromFile();
   if (saved.length === 0) return;
 
-  logger.info({ count: saved.length }, 'restoring connections');
+  logger.info({ count: saved.length }, "restoring connections");
   const migrated = [];
   let needsResave = false;
 
@@ -440,11 +531,23 @@ async function restoreConnections() {
         name: rec.name,
         meta: rec.meta,
         sslMode: rec.sslMode,
-        schema: rec.schema || 'public',
+        schema: rec.schema || "public",
+        lastError: null,
       });
-      logger.info({ id: rec.id, name: rec.name }, 'restored connection');
+      logger.info({ id: rec.id, name: rec.name }, "restored connection");
     } catch (err) {
-      logger.error({ id: rec.id, name: rec.name, err: err.message }, 'restore failed');
+      connections.set(rec.id, {
+        pool: null,
+        name: rec.name,
+        meta: rec.meta,
+        sslMode: rec.sslMode,
+        schema: rec.schema || "public",
+        lastError: err.message,
+      });
+      logger.error(
+        { id: rec.id, name: rec.name, err: err.message },
+        "restore failed"
+      );
     }
   }
 
@@ -453,14 +556,14 @@ async function restoreConnections() {
 
 function updateConnectionSchema(connectionId, schema) {
   const conn = connections.get(connectionId);
-  if (!conn) throw new Error('Connection not found');
+  if (!conn) throw new Error("Connection not found");
   conn.schema = schema;
   saveConnectionsToFile();
 }
 
 function getConnectionSchema(connectionId) {
   const conn = connections.get(connectionId);
-  return conn ? (conn.schema || null) : null;
+  return conn ? conn.schema || null : null;
 }
 
 function getConnectionString(connectionId) {
@@ -479,35 +582,57 @@ function getConnectionString(connectionId) {
 async function openStandalone({ url, connection, schema } = {}) {
   if (url) {
     const meta = parseConnectionUrl(url);
-    if (!meta) throw new Error('Could not parse connection string');
+    if (!meta) throw new Error("Could not parse connection string");
     const password = meta.password;
     delete meta.password;
     // ponytail: no sslmode in the URL means plain TCP for a local database
     // (docker, Supabase CLI) and best-effort TLS elsewhere, like libpq's prefer.
-    const local = ['localhost', '127.0.0.1', '::1'].includes(meta.host);
-    const sslMode = meta.params?.sslmode || (local ? 'disable' : 'prefer');
+    const local = ["localhost", "127.0.0.1", "::1"].includes(meta.host);
+    const sslMode = meta.params?.sslmode || (local ? "disable" : "prefer");
     const sql = await openPool(meta, password, sslMode);
-    return { sql, label: meta.database || 'postgres', schema: schema || 'public' };
+    return {
+      sql,
+      label: meta.database || "postgres",
+      schema: schema || "public",
+    };
   }
   const saved = loadConnectionsFromFile().filter((r) => r.meta);
   if (!saved.length) {
-    throw new Error('No saved connections. Add one in the pglens UI, or pass --url.');
+    throw new Error(
+      "No saved connections. Add one in the pglens UI, or pass --url."
+    );
   }
   let rec;
   if (connection) {
     const want = String(connection).toLowerCase();
-    const hits = saved.filter((r) => r.id === connection || String(r.name).toLowerCase() === want);
-    if (hits.length > 1) throw new Error(`More than one connection is named "${connection}". Pass its id.`);
+    const hits = saved.filter(
+      (r) => r.id === connection || String(r.name).toLowerCase() === want
+    );
+    if (hits.length > 1)
+      throw new Error(
+        `More than one connection is named "${connection}". Pass its id.`
+      );
     rec = hits[0];
   } else if (saved.length === 1) {
     rec = saved[0];
   }
   if (!rec) {
-    const names = saved.map((r) => `  ${r.name}  (${r.id})`).join('\n');
-    throw new Error(`${connection ? `No connection "${connection}"` : 'Pick a connection with --connection'}. Saved:\n${names}`);
+    const names = saved.map((r) => `  ${r.name}  (${r.id})`).join("\n");
+    throw new Error(
+      `${
+        connection
+          ? `No connection "${connection}"`
+          : "Pick a connection with --connection"
+      }. Saved:\n${names}`
+    );
   }
   const sql = await openPool(rec.meta, await getPassword(rec.id), rec.sslMode);
-  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id };
+  return {
+    sql,
+    label: rec.name,
+    schema: schema || rec.schema || "public",
+    connectionId: rec.id,
+  };
 }
 
 module.exports = {
