@@ -174,8 +174,13 @@ same command: `pglens` with the arguments `mcp --connection mydb`. Options:
 **Reads stay read-only.** Every query runs in a `READ ONLY` transaction that is
 rolled back, after a check that rejects writes, DDL and side-effecting
 functions. Queries time out after 15 seconds. Credential-like columns and your
-AI-mode redaction list come back as `[redacted]`. Every call is logged
-(`pglens logs`).
+AI-mode redaction list come back as `[redacted]`, also when a query renames them
+or computes something from them. Every call is logged (`pglens logs`).
+
+These checks are a safety net. An agent can still learn about a hidden column by
+filtering on it, and functions in your database can read anything they are
+allowed to. For a hard guarantee, connect agents with a Postgres role that can't
+read those columns.
 
 **Writes need your approval.** `propose_write` sends SQL and a reason to the
 **Agent requests** page (sidebar, with a pending count). Approve runs all of it

@@ -72,109 +72,98 @@ function pushStatement(out, raw) {
 }
 
 /**
+ * Lex SQL into [type, text] tokens: comment, string, quoted (identifier), word,
+ * or other (one character). Joining the texts gives back the input.
+ */
+function* tokens(sql) {
+  const n = sql.length;
+  let i = 0;
+  let prev = ''; // the word directly before this token
+  while (i < n) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    let type = 'other';
+    let end = i + 1;
+    let tag;
+
+    if (ch === '-' && next === '-') {
+      type = 'comment';
+      end = lineCommentEnd(sql, i);
+    } else if (ch === '/' && next === '*') {
+      // nestable in Postgres
+      type = 'comment';
+      let depth = 1;
+      end = i + 2;
+      while (end < n && depth > 0) {
+        if (sql[end] === '/' && sql[end + 1] === '*') { depth++; end += 2; }
+        else if (sql[end] === '*' && sql[end + 1] === '/') { depth--; end += 2; }
+        else end++;
+      }
+    } else if (ch === "'" || ch === '"') {
+      type = ch === "'" ? 'string' : 'quoted';
+      // A standalone E/e prefix enables backslash escapes.
+      const escapes = ch === "'" && /^e$/i.test(prev);
+      while (end < n) {
+        if (escapes && sql[end] === '\\') { end += 2; continue; }
+        if (sql[end] === ch) {
+          if (sql[end + 1] === ch) { end += 2; continue; } // doubled = escaped
+          end += 1;
+          break;
+        }
+        end += 1;
+      }
+    } else if ((tag = matchDollarTag(sql, i))) {
+      type = 'string';
+      const close = sql.indexOf(tag, i + tag.length);
+      end = close === -1 ? n : close + tag.length;
+    } else {
+      // Taken whole, so a `$` inside an identifier opens nothing.
+      IDENT.lastIndex = i;
+      const word = IDENT.exec(sql);
+      if (word) {
+        type = 'word';
+        end = i + word[0].length;
+      }
+    }
+
+    const text = sql.slice(i, end);
+    yield [type, text];
+    prev = type === 'word' ? text : '';
+    i = end;
+  }
+}
+
+/**
  * Split a SQL script into individual statements. Returns `[]` when the script
  * is empty or only whitespace/comments.
  */
 function splitStatements(sql) {
   const out = [];
   let buf = '';
-  let i = 0;
-  const n = sql.length;
-
-  while (i < n) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-
-    // -- line comment
-    if (ch === '-' && next === '-') {
-      const stop = lineCommentEnd(sql, i);
-      buf += sql.slice(i, stop);
-      i = stop;
-      continue;
-    }
-
-    // /* block comment */ (nestable in Postgres)
-    if (ch === '/' && next === '*') {
-      let depth = 1;
-      let j = i + 2;
-      while (j < n && depth > 0) {
-        if (sql[j] === '/' && sql[j + 1] === '*') { depth++; j += 2; }
-        else if (sql[j] === '*' && sql[j + 1] === '/') { depth--; j += 2; }
-        else j++;
-      }
-      buf += sql.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    // identifier or keyword, taken whole so a `$` inside it opens nothing
-    IDENT.lastIndex = i;
-    const ident = IDENT.exec(sql);
-    if (ident) {
-      buf += ident[0];
-      i += ident[0].length;
-      continue;
-    }
-
-    // $tag$ dollar-quoted body $tag$
-    const tag = matchDollarTag(sql, i);
-    if (tag) {
-      const close = sql.indexOf(tag, i + tag.length);
-      const stop = close === -1 ? n : close + tag.length;
-      buf += sql.slice(i, stop);
-      i = stop;
-      continue;
-    }
-
-    // '...' string. A leading standalone E/e enables backslash escapes.
-    if (ch === "'") {
-      const prev = buf[buf.length - 1] || '';
-      const beforePrev = buf[buf.length - 2] || '';
-      const isEscape = (prev === 'e' || prev === 'E') && !/[A-Za-z0-9_$\u0080-\uffff]/.test(beforePrev);
-      let j = i + 1;
-      while (j < n) {
-        if (isEscape && sql[j] === '\\') { j += 2; continue; }
-        if (sql[j] === "'") {
-          if (sql[j + 1] === "'") { j += 2; continue; } // '' escaped quote
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      buf += sql.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    // "..." quoted identifier
-    if (ch === '"') {
-      let j = i + 1;
-      while (j < n) {
-        if (sql[j] === '"') {
-          if (sql[j + 1] === '"') { j += 2; continue; } // "" escaped quote
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      buf += sql.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    // ; statement terminator
-    if (ch === ';') {
+  for (const [type, text] of tokens(sql)) {
+    if (type === 'other' && text === ';') {
       pushStatement(out, buf);
       buf = '';
-      i += 1;
-      continue;
+    } else {
+      buf += text;
     }
-
-    buf += ch;
-    i += 1;
   }
-
   pushStatement(out, buf);
+  return out;
+}
+
+/**
+ * The same SQL with comments blanked and identifiers unquoted, for keyword and
+ * function-name checks: a quoted name, or a comment before the `(`, is still a call.
+ * For matching only, never to run.
+ */
+function normalizeForMatch(sql) {
+  let out = '';
+  for (const [type, text] of tokens(sql)) {
+    if (type === 'comment') out += ' ';
+    else if (type === 'quoted') out += text.replace(/^"|"$/g, '').replace(/""/g, '"');
+    else out += text;
+  }
   return out;
 }
 
@@ -194,4 +183,4 @@ function controlsTransaction(stmt) {
   return TRANSACTION_CONTROL.test(stmt);
 }
 
-module.exports = { splitStatements, needsNoTransaction, controlsTransaction };
+module.exports = { splitStatements, normalizeForMatch, needsNoTransaction, controlsTransaction };

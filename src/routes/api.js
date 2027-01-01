@@ -1769,7 +1769,7 @@ async function runProposal(p) {
           await conn.query(`SET ${searchPath}`);
           return await runStatements(conn, statements);
         } finally {
-          conn.release();
+          await conn.release();
         }
       }
       return transaction(async (tx) => {

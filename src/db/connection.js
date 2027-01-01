@@ -22,6 +22,7 @@ const {
   getPassword,
   deletePassword,
 } = require('./secrets');
+const { controlsTransaction } = require('./statements');
 const { listExternalConnections } = require('../extensions/connectionSource');
 const { notify } = require('../extensions/syncAdapter');
 
@@ -49,12 +50,54 @@ async function notifyClosing(connectionId) {
       logger.warn({ err: err.message }, 'pool-closing listener failed');
     }
   }
+  await Promise.all(pendingResets);
 }
 
 // postgres.js sends a query with no parameters over the simple protocol, which
 // runs every statement in the text. The extended protocol accepts exactly one,
 // so a statement hidden from our splitter is refused by Postgres, not executed.
 const ONE_STATEMENT = { simple: false };
+
+const RESET_SESSION = `RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; CLOSE ALL;
+  UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP`;
+
+// Backends being reset. pool.end() never returns if one is released after it is
+// called, so closing a pool waits for these first.
+const pendingResets = new Set();
+
+// Inside a transaction now() stays at its start; in an aborted one this fails.
+async function inOpenTransaction(reserved) {
+  try {
+    const [r] = await reserved.unsafe('SELECT pg_catalog.now() <> pg_catalog.statement_timestamp() AS open');
+    return r.open;
+  } catch (err) {
+    return err.code === '25P02';
+  }
+}
+
+/**
+ * Give a backend that ran the user's SQL back to the pool as it came: no open
+ * transaction, SET, role, temp table, cursor or advisory lock for the next query
+ * to inherit. Never throws. Not DISCARD ALL, which would also drop the prepared
+ * statements postgres.js caches.
+ */
+function resetAndRelease(reserved) {
+  const done = resetSession(reserved).finally(() => {
+    reserved.release();
+    pendingResets.delete(done);
+  });
+  pendingResets.add(done);
+  return done;
+}
+
+async function resetSession(reserved) {
+  try {
+    if (await inOpenTransaction(reserved)) await reserved.unsafe('ROLLBACK');
+    await reserved.unsafe(RESET_SESSION);
+  } catch (err) {
+    logger.warn({ err: err.message }, 'session reset failed');
+  }
+}
 
 function createPoolWrapper(sqlClient) {
   return {
@@ -88,9 +131,14 @@ function createPoolWrapper(sqlClient) {
             durationMs: Date.now() - started,
           });
         }
+        // A later run may get another backend, so this could never be committed.
+        if (statements.some(controlsTransaction) && await inOpenTransaction(reserved)) {
+          await reserved.unsafe('ROLLBACK');
+          throw new Error('This left a transaction open, so it was rolled back. Add COMMIT, or use Transaction mode.');
+        }
         return results;
       } finally {
-        reserved.release();
+        resetAndRelease(reserved); // not awaited: the result is ready
       }
     },
     /**
@@ -117,7 +165,7 @@ function createPoolWrapper(sqlClient) {
           try { await reserved.unsafe('ROLLBACK'); } catch { /* connection already gone */ }
         }
       } finally {
-        reserved.release();
+        resetAndRelease(reserved);
       }
     },
     /**
@@ -139,7 +187,7 @@ function createPoolWrapper(sqlClient) {
         );
         return { rows: result };
       } finally {
-        reserved.release();
+        resetAndRelease(reserved);
       }
     },
     /**
@@ -324,7 +372,7 @@ function wrapReserved(reserved) {
       const result = await reserved.unsafe(queryText, params || [], ONE_STATEMENT);
       return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
     },
-    release: () => reserved.release(),
+    release: () => resetAndRelease(reserved),
   };
 }
 

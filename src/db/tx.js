@@ -81,7 +81,7 @@ function createTxManager({ reserveConnection: reserve, idleTimeoutMs = IDLE_TIME
     } catch (err) {
       logger.warn({ tabId: session.tabId, err: err.message }, `transaction ${stmt} failed`);
     } finally {
-      try { reserved.release(); } catch { /* already released */ }
+      try { await reserved.release(); } catch { /* already released */ }
     }
   }
 
