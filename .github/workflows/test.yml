@@ -1,0 +1,82 @@
+name: Tests
+
+# Called by the release and Docker workflows, which publish only if this passes.
+on:
+  workflow_call:
+  pull_request:
+    branches: [dev, master]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Unit and integration (Postgres ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest and newest supported: redaction reads EXPLAIN output, which
+        # differs between versions.
+        postgres: ['15', '18']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_USER: pglens
+          POSTGRES_PASSWORD: pglens
+          POSTGRES_DB: pglens_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pglens -d pglens_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm test
+
+      # The tests skip themselves without this URL.
+      - run: npm run test:integration
+        env:
+          PGLENS_TEST_DB_URL: postgresql://pglens:pglens@127.0.0.1:5432/pglens_test
+
+  frontend:
+    name: Frontend and browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            client-next/package-lock.json
+
+      - run: npm ci
+
+      - run: npm --prefix client-next ci
+
+      - run: npm --prefix client-next test
+
+      # Type-checks too.
+      - run: npm --prefix client-next run build
+
+      - run: npx playwright install --with-deps --only-shell chromium
+
+      - run: npm run test:e2e
+        env:
+          PGLENS_SECRET_STORE: file
