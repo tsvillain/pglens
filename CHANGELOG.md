@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.1] - 2027-01-01
+
+Security release. If you use `pglens mcp`, update now and restart your agents:
+3.8.0 to 3.9.0 are affected.
+
+### Security
+
+- An agent could read columns meant to come back as `[redacted]` by renaming
+  them (`password_hash AS x`) or computing from them (`row_to_json(u)`). Each
+  result column is now traced to the table it came from, and values that
+  Postgres quotes in conversion errors are hidden too.
+- The check that blocks functions such as `pg_terminate_backend` and
+  `pg_read_file` missed quoted names and comments before the parenthesis. It now
+  sees through both, and also blocks functions that run a string as SQL. AI
+  mode's automatic row count uses the same check.
+
+### Fixed
+
+- Editing a connection to point at another database no longer redirects agent
+  requests already waiting on it. Each request records the database it was
+  written for, and pglens refuses to estimate or run it anywhere else. Requests
+  queued by 3.9.0 or earlier don't record one, so they have to be proposed again.
+- An agent request no longer stays on "running" forever when pglens stops while
+  it runs. Stopping pglens normally waits for it to finish; after a crash, the
+  next start marks it failed and says to check the database.
+- Settings changed by an approved request (`SET`, `SET ROLE`, temporary tables)
+  no longer carry over to later queries. Each request runs on its own database
+  connection, closed afterwards.
+- The SQL editor no longer passes `SET`, temporary tables or advisory locks on to
+  later queries. In auto-commit mode, a `BEGIN` without a `COMMIT` in the same run
+  is rolled back with an error; use Transaction mode to keep one open.
+- `pglens mcp` no longer loads a whole result into memory to return its first
+  rows. For a result cut at the cap, `row_count` is now the number of rows
+  returned, not the total.
+
 ## [3.9.0] - 2027-01-01
 
 Security release. If you use `pglens mcp`, update now: 3.8.0 and 3.8.1 are
@@ -834,7 +869,8 @@ migration 301-redirects to `/` so existing bookmarks keep working.
 - SQL injection prevention via table name sanitization
 - Input validation for pagination parameters
 
-[Unreleased]: https://github.com/tsvillain/pglens/compare/v3.9.0...HEAD
+[Unreleased]: https://github.com/tsvillain/pglens/compare/v3.9.1...HEAD
+[3.9.1]: https://github.com/tsvillain/pglens/compare/v3.9.0...v3.9.1
 [3.9.0]: https://github.com/tsvillain/pglens/compare/v3.8.1...v3.9.0
 [3.8.1]: https://github.com/tsvillain/pglens/compare/v3.8.0...v3.8.1
 [3.8.0]: https://github.com/tsvillain/pglens/compare/v3.7.0...v3.8.0

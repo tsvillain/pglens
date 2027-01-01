@@ -18,6 +18,7 @@ const { loadOrCreateToken } = require('./auth');
 const { getAuthProvider } = require('./extensions/authProvider');
 const { sendError, codes } = require('./http/errors');
 const { closePool, restoreConnections } = require('./db/connection');
+const proposals = require('./db/proposals');
 const apiRoutes = require('./routes/api');
 
 const { bindHost: BIND_HOST, fixedPort, publicUrl, allowedHosts, displayUrl } = require('./config/host');
@@ -37,6 +38,13 @@ async function startServer({ standalone = true } = {}) {
   const token = loadOrCreateToken();
 
   await restoreConnections();
+
+  try {
+    const recovered = proposals.recoverInterrupted();
+    if (recovered.length) logger.warn({ proposals: recovered }, 'agent proposals interrupted by an earlier shutdown');
+  } catch (err) {
+    logger.error({ err: err.message }, 'could not close interrupted agent proposals');
+  }
 
   const app = express();
   let port = fixedPort ?? DEFAULT_PORT;

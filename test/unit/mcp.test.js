@@ -13,7 +13,6 @@ const path = require('node:path');
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'pglens-mcp-'));
 
 const { handleMessage, createTools, shapeRows, TOOLS } = require('../../src/mcp');
-const { compileRedactRules } = require('../../src/ai/assistant');
 
 // Fake postgres.js client: records statements, returns `rows` for the agent's.
 function fakeSql(rows = [], columns = []) {
@@ -23,10 +22,14 @@ function fakeSql(rows = [], columns = []) {
     begin: async (mode, fn) => {
       seen.push(`BEGIN ${mode}`);
       const tx = {
-        unsafe: async (text) => {
+        unsafe: (text) => {
           seen.push(text.trim());
-          if (/^SET LOCAL|pg_class WHERE oid/.test(text.trim())) return Object.assign([], { columns: [] });
-          return Object.assign([...rows], { columns });
+          const none = /^SET LOCAL|pg_class|^EXPLAIN \(VERBOSE/.test(text.trim());
+          const result = (r) => Object.assign([...r], { columns: none ? [] : columns });
+          if (/^EXPLAIN \(VERBOSE/.test(text)) return Promise.resolve([{ 'QUERY PLAN': [{ Plan: { Output: [] } }] }]);
+          const p = Promise.resolve(result(none ? [] : rows));
+          p.cursor = async (n, fn) => { await fn(result(rows.slice(0, n))); return result([]); };
+          return p;
         },
       };
       return fn(tx);
@@ -136,7 +139,7 @@ test('query runs inside a read only transaction and caps rows', async () => {
   const body = JSON.parse(res.result.content[0].text);
   assert.equal(sql.seen[0], 'BEGIN read only');
   assert.ok(sql.seen.includes('SET LOCAL search_path TO "app", public'));
-  assert.equal(body.row_count, 5);
+  assert.equal(body.row_count, 2);
   assert.equal(body.truncated, true);
   assert.deepEqual(body.rows, [{ id: 0 }, { id: 1 }]);
 });
@@ -148,16 +151,10 @@ test('postgres errors come back as tool errors the agent can read', async () => 
   assert.match(res.result.content[0].text, /relation "nope" does not exist/);
 });
 
-test('shapeRows masks credential columns and redaction rules, clips and collapses binary', () => {
-  const isRedacted = compileRedactRules(['payments', 'users.email']);
-  const tableOf = new Map([[1, 'users'], [2, 'payments']]);
-  const columns = [
-    { name: 'id', table: 1 }, { name: 'email', table: 1 }, { name: 'password_hash', table: 1 },
-    { name: 'amount', table: 2 }, { name: 'blob', table: 0 }, { name: 'bio', table: 1 },
-  ];
+test('shapeRows masks, clips and collapses binary', () => {
   const [row] = shapeRows(
     [{ id: 1, email: 'a@example.com', password_hash: 'x', amount: '9.99', blob: Buffer.alloc(3), bio: 'y'.repeat(3000) }],
-    columns, tableOf, isRedacted,
+    new Set(['email', 'password_hash', 'amount']),
   );
   assert.equal(row.id, 1);
   assert.equal(row.email, '[redacted]');

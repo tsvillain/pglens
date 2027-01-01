@@ -387,6 +387,15 @@ test('isReadOnly rejects SELECT INTO and side-effecting built-ins', () => {
     "SELECT set_config('search_path', 'x', false)",
     'SELECT pg_advisory_lock(1)',
     'WITH x AS (SELECT 1) SELECT pg_reload_conf() FROM x',
+    // Quoted, commented or escaped spellings are the same call.
+    'SELECT "pg_terminate_backend"(1)',
+    'SELECT pg_catalog."pg_sleep" (1)',
+    'SELECT pg_sleep/* x */(1)',
+    'SELECT pg_sleep -- x\n(1)',
+    `SELECT '--', "pg_sleep"(1)`,
+    'SELECT U&"pg\\005fsleep"(1)',
+    // Functions that run a string as SQL.
+    "SELECT query_to_xml('select pg_sl' || 'eep(1)', true, true, '')",
   ]) {
     assert.equal(isReadOnly(sql), false, sql);
   }
