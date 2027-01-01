@@ -1,6 +1,6 @@
 {
   "name": "pglens",
-  "version": "3.8.1",
+  "version": "3.9.0",
   "description": "Read-only Postgres access for coding agents over MCP, with writes you approve. Plus a local PostgreSQL GUI.",
   "mcpName": "io.github.tsvillain/pglens",
   "bin": {
