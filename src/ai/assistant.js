@@ -27,7 +27,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const secrets = require('../db/secrets');
-const { splitStatements } = require('../db/statements');
+const { splitStatements, normalizeForMatch } = require('../db/statements');
 const { quoteIdent, quoteQualifiedIdent } = require('../db/identifier');
 const { AI_CONFIG_FILE, ensureLayout } = require('../config/paths');
 const logger = require('../log');
@@ -202,7 +202,10 @@ const UNSAFE_FUNCTION = new RegExp(
     'set_config', 'setval', 'nextval',
     'pg_notify', 'pg_logical_emit_message',
     'pg_create_\\w+', 'pg_drop_replication_slot', 'pg_replication_origin_\\w+',
-    'pg_import_system_collations',
+    'pg_import_system_collations', 'pg_stat_reset\\w*', 'pg_stat_statements_reset',
+    // These run SQL given as a string, which this check can't see into.
+    '(?:query|table|schema|database|cursor)_to_xml\\w*', 'ts_stat', 'ts_rewrite',
+    'crosstab\\w*', 'connectby',
   ].join('|')
   + ')\\s*\\(',
   'i',
@@ -223,9 +226,13 @@ function isReadOnly(sql) {
   const stmts = splitStatements(sql);
   if (stmts.length === 0) return false;
   const allowedStart = /^\s*(with|select|explain|show|table|values)\b/i;
-  return stmts.every((s) => allowedStart.test(s)
-    && !WRITE_KEYWORD.test(s)
-    && !UNSAFE_FUNCTION.test(s));
+  return stmts.every((s) => {
+    const code = normalizeForMatch(s);
+    return allowedStart.test(s)
+      && !WRITE_KEYWORD.test(code)
+      && !UNSAFE_FUNCTION.test(code)
+      && !/\bu&"/i.test(s); // U&"…" spells a name in escapes
+  });
 }
 
 // ---- Schema grounding -------------------------------------------------------

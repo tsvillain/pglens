@@ -155,3 +155,9 @@ test('a dollar sign inside an identifier does not open a dollar-quote', () => {
   assert.deepEqual(splitStatements('SELECT 1 AS é$b$; COMMIT'), ['SELECT 1 AS é$b$', 'COMMIT']);
   assert.deepEqual(splitStatements('SELECT $é$a;b$é$'), ['SELECT $é$a;b$é$']);
 });
+
+test('normalizeForMatch blanks comments and unquotes names, not strings', () => {
+  const { normalizeForMatch } = require('../../src/db/statements');
+  assert.equal(normalizeForMatch('SELECT "a""b"/* x */(1) -- y'), 'SELECT a"b (1)  ');
+  assert.equal(normalizeForMatch(`SELECT '--"x"', $$/* z */$$`), `SELECT '--"x"', $$/* z */$$`);
+});

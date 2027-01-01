@@ -22,6 +22,7 @@ const {
   getPassword,
   deletePassword,
 } = require('./secrets');
+const { controlsTransaction } = require('./statements');
 const { listExternalConnections } = require('../extensions/connectionSource');
 const { notify } = require('../extensions/syncAdapter');
 
@@ -49,12 +50,54 @@ async function notifyClosing(connectionId) {
       logger.warn({ err: err.message }, 'pool-closing listener failed');
     }
   }
+  await Promise.all(pendingResets);
 }
 
 // postgres.js sends a query with no parameters over the simple protocol, which
 // runs every statement in the text. The extended protocol accepts exactly one,
 // so a statement hidden from our splitter is refused by Postgres, not executed.
 const ONE_STATEMENT = { simple: false };
+
+const RESET_SESSION = `RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; CLOSE ALL;
+  UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP`;
+
+// Backends being reset. pool.end() never returns if one is released after it is
+// called, so closing a pool waits for these first.
+const pendingResets = new Set();
+
+// Inside a transaction now() stays at its start; in an aborted one this fails.
+async function inOpenTransaction(reserved) {
+  try {
+    const [r] = await reserved.unsafe('SELECT pg_catalog.now() <> pg_catalog.statement_timestamp() AS open');
+    return r.open;
+  } catch (err) {
+    return err.code === '25P02';
+  }
+}
+
+/**
+ * Give a backend that ran the user's SQL back to the pool as it came: no open
+ * transaction, SET, role, temp table, cursor or advisory lock for the next query
+ * to inherit. Never throws. Not DISCARD ALL, which would also drop the prepared
+ * statements postgres.js caches.
+ */
+function resetAndRelease(reserved) {
+  const done = resetSession(reserved).finally(() => {
+    reserved.release();
+    pendingResets.delete(done);
+  });
+  pendingResets.add(done);
+  return done;
+}
+
+async function resetSession(reserved) {
+  try {
+    if (await inOpenTransaction(reserved)) await reserved.unsafe('ROLLBACK');
+    await reserved.unsafe(RESET_SESSION);
+  } catch (err) {
+    logger.warn({ err: err.message }, 'session reset failed');
+  }
+}
 
 function createPoolWrapper(sqlClient) {
   return {
@@ -88,9 +131,14 @@ function createPoolWrapper(sqlClient) {
             durationMs: Date.now() - started,
           });
         }
+        // A later run may get another backend, so this could never be committed.
+        if (statements.some(controlsTransaction) && await inOpenTransaction(reserved)) {
+          await reserved.unsafe('ROLLBACK');
+          throw new Error('This left a transaction open, so it was rolled back. Add COMMIT, or use Transaction mode.');
+        }
         return results;
       } finally {
-        reserved.release();
+        resetAndRelease(reserved); // not awaited: the result is ready
       }
     },
     /**
@@ -117,7 +165,7 @@ function createPoolWrapper(sqlClient) {
           try { await reserved.unsafe('ROLLBACK'); } catch { /* connection already gone */ }
         }
       } finally {
-        reserved.release();
+        resetAndRelease(reserved);
       }
     },
     /**
@@ -139,7 +187,7 @@ function createPoolWrapper(sqlClient) {
         );
         return { rows: result };
       } finally {
-        reserved.release();
+        resetAndRelease(reserved);
       }
     },
     /**
@@ -315,14 +363,49 @@ function getPool(connectionId) {
 async function reserveConnection(connectionId) {
   const conn = connections.get(connectionId);
   if (!conn) return null;
-  const reserved = await conn.pool.reserve();
+  return wrapReserved(await conn.pool.reserve());
+}
+
+function wrapReserved(reserved) {
   return {
     query: async (queryText, params) => {
       const result = await reserved.unsafe(queryText, params || [], ONE_STATEMENT);
       return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
     },
-    release: () => reserved.release(),
+    release: () => resetAndRelease(reserved),
   };
+}
+
+/**
+ * Run `fn({ transaction, reserve })` on a connection of its own, closed
+ * afterwards. Agent SQL can change session state (SET, SET ROLE, temp tables,
+ * advisory locks) that outlives its transaction; on a pooled backend the next
+ * query would inherit it.
+ */
+async function withOwnConnection(connectionId, fn) {
+  const sql = postgres({ ...connections.get(connectionId).pool.options, max: 1 });
+  try {
+    return await fn({
+      transaction: createPoolWrapper(sql).transaction,
+      reserve: async () => wrapReserved(await sql.reserve()),
+    });
+  } finally {
+    await sql.end({ timeout: 5 }).catch(() => { /* already gone */ });
+  }
+}
+
+/**
+ * The database a postgres.js client really talks to, as `db on host:port`.
+ * Editing a connection keeps its id, so the id alone doesn't say where SQL runs.
+ */
+function describeTarget(sql) {
+  const { host, port, database } = sql.options;
+  return `${database} on ${[].concat(host).map((h, i) => `${h}:${[].concat(port)[i]}`).join(',')}`;
+}
+
+function getTarget(connectionId) {
+  const conn = connections.get(connectionId);
+  return conn ? describeTarget(conn.pool) : null;
 }
 
 async function getConnections() {
@@ -513,14 +596,16 @@ async function openStandalone({ url, connection, schema } = {}) {
     throw new Error(`${connection ? `No connection "${connection}"` : 'Pick a connection with --connection'}. Saved:\n${names}`);
   }
   const sql = await openPool(rec.meta, await getPassword(rec.id), rec.sslMode);
-  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id };
+  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id, target: describeTarget(sql) };
 }
 
 module.exports = {
   openStandalone,
   createPool,
   getPool,
+  getTarget,
   reserveConnection,
+  withOwnConnection,
   onPoolClosing,
   closePool,
   checkConnection,

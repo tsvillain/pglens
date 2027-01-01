@@ -23,8 +23,9 @@
 const readline = require('readline');
 const logger = require('./log');
 const { quoteIdent } = require('./db/identifier');
-const { splitStatements, needsNoTransaction, controlsTransaction } = require('./db/statements');
+const { splitStatements, normalizeForMatch, needsNoTransaction, controlsTransaction } = require('./db/statements');
 const { isReadOnly, compileRedactRules, getConfig } = require('./ai/assistant');
+const { redactedColumns } = require('./db/redactPlan');
 const proposals = require('./db/proposals');
 
 const VERSION = require('../package.json').version;
@@ -42,7 +43,7 @@ const PROPOSAL_POLL_MS = 1000;
  * is opened READ ONLY and a first query runs before the agent's, which locks
  * the mode: `SET TRANSACTION READ WRITE` fails once any query has run.
  */
-async function readOnlyQuery(sql, schema, text, params = []) {
+async function readOnlyQuery(sql, schema, text, { params = [], maxRows, isRedacted } = {}) {
   const ROLLBACK = Symbol('rollback');
   let out;
   try {
@@ -51,13 +52,20 @@ async function readOnlyQuery(sql, schema, text, params = []) {
       await tx.unsafe(`SET LOCAL search_path TO ${quoteIdent(schema)}, public`);
       // Extended protocol: Postgres refuses more than one statement, so a COMMIT
       // the splitter missed can't end the READ ONLY transaction.
-      const rows = await tx.unsafe(text, params, { simple: false });
-      // Table names for redaction: result columns carry the source table oid.
-      const oids = [...new Set((rows.columns || []).map((c) => c.table).filter(Boolean))];
-      const names = oids.length
-        ? await tx.unsafe('SELECT oid::int AS oid, relname FROM pg_class WHERE oid = ANY($1::oid[])', [oids])
+      const q = tx.unsafe(text, params, { simple: false });
+      let rows;
+      if (maxRows) {
+        // Fetch one batch and close the cursor, so a huge result never loads.
+        const end = await q.cursor(maxRows, (batch) => { rows = batch; return sql.CLOSE; });
+        rows = rows || end;
+      } else {
+        rows = await q;
+      }
+      const columns = rows.columns || [];
+      const masks = isRedacted
+        ? await redactedColumns(tx, columns, text, normalizeForMatch(text), isRedacted)
         : [];
-      out = { rows, tableOf: new Map(names.map((n) => [n.oid, n.relname])) };
+      out = { rows, columns, masked: new Set(columns.filter((_c, i) => masks[i]).map((c) => c.name)) };
       throw ROLLBACK;
     });
   } catch (err) {
@@ -67,12 +75,7 @@ async function readOnlyQuery(sql, schema, text, params = []) {
 }
 
 // Mask redacted cells, clip long values, collapse binary. Mutates nothing.
-function shapeRows(rows, columns, tableOf, isRedacted) {
-  const masked = new Set(
-    (columns || [])
-      .filter((c) => isRedacted(tableOf.get(c.table) || '', c.name))
-      .map((c) => c.name),
-  );
+function shapeRows(rows, masked) {
   return rows.map((row) => {
     const o = {};
     for (const [k, v] of Object.entries(row)) {
@@ -112,7 +115,7 @@ const TOOLS = [
       'Run ONE read-only SQL statement (SELECT, WITH, EXPLAIN, SHOW, VALUES, TABLE) and get rows as JSON. '
       + 'Writes, DDL and side-effecting functions are rejected; the database enforces read-only as well. '
       + `Rows are capped (default ${DEFAULT_ROWS}, max ${MAX_ROWS}); add your own LIMIT/ORDER BY for large tables. `
-      + 'Credential-like columns come back as [redacted].',
+      + 'Credential-like columns, and values computed from them, come back as [redacted].',
     inputSchema: {
       type: 'object',
       properties: {
@@ -174,10 +177,16 @@ function proposalView(p) {
   return out;
 }
 
+// The planner's statistics hold sampled column values, redacted columns included.
+const STATISTICS_RULES = [
+  ...[1, 2, 3, 4, 5].map((i) => `pg_statistic.stavalues${i}`),
+  'pg_statistic_ext_data.stxdmcv', 'pg_statistic_ext_data.stxdexpr',
+];
+
 class ToolError extends Error {}
 
-function createTools({ sql, schema, redact = [], connectionId = null, label = '', waitMs = PROPOSAL_WAIT_MS }) {
-  const isRedacted = compileRedactRules(redact);
+function createTools({ sql, schema, redact = [], connectionId = null, target, label = '', waitMs = PROPOSAL_WAIT_MS }) {
+  const isRedacted = compileRedactRules([...redact, ...STATISTICS_RULES]);
 
   return {
     async list_tables() {
@@ -189,7 +198,7 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
                obj_description(c.oid, 'pg_class') AS comment
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f')
-        ORDER BY c.relname`, [schema]);
+        ORDER BY c.relname`, { params: [schema] });
       return { schema, tables: [...rows] };
     },
 
@@ -221,7 +230,7 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
            WHERE k.confrelid = t.oid AND k.contype = 'f') AS referenced_by,
           (SELECT json_agg(pg_get_indexdef(i.indexrelid))
            FROM pg_index i WHERE i.indrelid = t.oid) AS indexes
-        FROM t`, [schema, table]);
+        FROM t`, { params: [schema, table] });
       if (!rows.length) throw new ToolError(`No table "${table}" in schema "${schema}". Call list_tables.`);
       return { schema, table, ...rows[0] };
     },
@@ -237,13 +246,22 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
         );
       }
       const cap = Math.min(Math.max(1, Number(maxRows) || DEFAULT_ROWS), MAX_ROWS);
-      const { rows, tableOf } = await readOnlyQuery(sql, schema, stmts[0]);
-      const shaped = shapeRows(rows.slice(0, cap), rows.columns, tableOf, isRedacted);
+      let result;
+      try {
+        result = await readOnlyQuery(sql, schema, stmts[0], { maxRows: cap + 1, isRedacted });
+      } catch (err) {
+        // Data errors quote the value: `invalid input syntax for type integer: "…"`.
+        if (String(err.code).startsWith('22')) err.message = err.message.replace(/".*"/s, '"[redacted]"');
+        throw err;
+      }
+      const { rows, columns, masked } = result;
+      const truncated = rows.length > cap;
       return {
-        row_count: rows.length,
-        truncated: rows.length > cap,
-        columns: (rows.columns || []).map((c) => c.name),
-        rows: shaped,
+        row_count: Math.min(rows.length, cap),
+        truncated,
+        ...(truncated ? { message: `Only the first ${cap} rows. Use count(*) for the total.` } : {}),
+        columns: columns.map((c) => c.name),
+        rows: shapeRows(rows.slice(0, cap), masked),
       };
     },
 
@@ -269,7 +287,7 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
       }
       let p;
       try {
-        p = proposals.create({ connectionId, connectionName: label, schema, sql: text, reason });
+        p = proposals.create({ connectionId, connectionName: label, target, schema, sql: text, reason });
       } catch (err) {
         throw new ToolError(err.message);
       }
@@ -354,9 +372,9 @@ async function handleMessage(msg, { tools, label }) {
  * Serve MCP on stdin/stdout until stdin closes. stdout carries protocol
  * messages only; anything human goes to stderr.
  */
-async function serveStdio({ sql, schema, label, connectionId }) {
+async function serveStdio({ sql, schema, label, connectionId, target }) {
   const { redact } = await getConfig().catch(() => ({ redact: [] }));
-  const tools = createTools({ sql, schema, redact, connectionId, label });
+  const tools = createTools({ sql, schema, redact, connectionId, target, label });
   const rl = readline.createInterface({ input: process.stdin });
   const pending = new Set();
 
