@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- SQL from a coding agent could hide a `COMMIT` from pglens behind a carriage
+  return in a comment or a `$` in a name. It ended the read-only transaction, so
+  the statements after it ran without approval, from the MCP `query` tool or
+  from **Estimate rows**. The splitter now reads both the way Postgres does, and
+  agent SQL is sent so that Postgres refuses more than one statement at a time.
+
 ### Fixed
 
+- A failed agent request is only called rolled back when it was. A failed
+  `CREATE INDEX CONCURRENTLY` can leave an invalid index, and a request that
+  committed but whose result could not be saved was reported as failed.
 - The slow query view no longer fails with "Expected string, received null"
   when the login lacks `pg_read_all_stats`. Postgres returns other roles'
   statements with a null `queryid` and hidden text; those rows now show as

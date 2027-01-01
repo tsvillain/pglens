@@ -1795,22 +1795,42 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
   if (moved.error) return sendError(res, 409, codes.CONFLICT, `Proposal is already ${moved.proposal.status}`);
 
   const statements = splitStatements(p.sql);
+  const inTransaction = !(statements.length === 1 && needsNoTransaction(statements[0]));
+  let committing = false;
+  let outcome;
   try {
     // CREATE INDEX CONCURRENTLY and the like can't run in a transaction; propose_write
     // only accepts them as the proposal's single statement.
-    const results = statements.length === 1 && needsNoTransaction(statements[0])
-      ? await runOutsideTransaction(p, statements[0])
-      : await pool.transaction(async (tx) => {
+    const results = inTransaction
+      ? await pool.transaction(async (tx) => {
         await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
-        return runStatements(tx, statements);
-      });
-    const done = proposals.transition(p.id, 'running', { status: 'applied', results, finishedAt: new Date().toISOString() });
-    logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
+        const out = await runStatements(tx, statements);
+        committing = true;
+        return out;
+      })
+      : await runOutsideTransaction(p, statements[0]);
+    outcome = { status: 'applied', results };
+  } catch (err) {
+    // Certain before COMMIT is sent, or when Postgres itself refuses the COMMIT
+    // (a deferred constraint). A connection lost during COMMIT could be either way,
+    // and outside a transaction a failure can leave an invalid index behind.
+    const rolledBack = inTransaction && (!committing || err.severity === 'ERROR');
+    outcome = { status: 'failed', error: err.message, rolledBack };
+  }
+
+  // Recorded apart from the run: failing to save the outcome must not change it.
+  try {
+    const done = proposals.transition(p.id, 'running', { ...outcome, finishedAt: new Date().toISOString() });
+    if (done.error) throw new Error(`proposal file: ${done.error}`);
+    if (outcome.status === 'applied') logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
+    else logger.warn({ proposal: p.id, err: outcome.error }, 'agent proposal failed');
     res.json({ proposal: done.proposal });
   } catch (err) {
-    const done = proposals.transition(p.id, 'running', { status: 'failed', error: err.message, finishedAt: new Date().toISOString() });
-    logger.warn({ proposal: p.id, err: err.message }, 'agent proposal failed');
-    res.json({ proposal: done.proposal });
+    logger.error({ proposal: p.id, outcome: outcome.status, err: err.message }, 'agent proposal outcome not saved');
+    const what = outcome.status === 'applied' ? 'The SQL was applied' : `The SQL failed (${outcome.error})`;
+    sendError(res, 500, codes.INTERNAL, `${what}, but pglens could not save that: ${err.message}`, {
+      hint: outcome.status === 'applied' ? 'Do not run it again.' : undefined,
+    });
   }
 });
 
@@ -1818,7 +1838,7 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
 // but never executes, so the agent's SQL runs nothing before it is approved.
 // Planner estimates, not counts. Each statement is planned against the
 // database as it is now, before the proposal's earlier statements ran.
-const LEADING_COMMENTS = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/;
+const LEADING_COMMENTS = /^(?:\s|--[^\n\r]*[\n\r]|\/\*[\s\S]*?\*\/)*/;
 const WRITE_START = /^(?:INSERT|UPDATE|DELETE|MERGE|WITH)\b/i;
 // ponytail: a SELECT calling a side-effecting function (set_config, DDL wrappers) slips past this.
 const READ_START = /^(?:SELECT|VALUES|TABLE|SHOW)\b/i;

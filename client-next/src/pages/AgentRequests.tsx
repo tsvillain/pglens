@@ -169,7 +169,9 @@ function HistoryRow({ p }: { p: AgentProposal }) {
       </div>
       <p className="text-xs text-muted-foreground">
         {p.status === 'applied' && p.results && summarize(p.results)}
-        {p.status === 'failed' && `Rolled back: ${p.error}`}
+        {p.status === 'failed' && (p.rolledBack
+          ? `Rolled back: ${p.error}`
+          : `Failed: ${p.error}. Not confirmed as rolled back; check the database before retrying.`)}
         {p.status === 'rejected' && (p.note ? `Note: ${p.note}` : 'No note')}
       </p>
       <details>

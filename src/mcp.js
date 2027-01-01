@@ -49,7 +49,9 @@ async function readOnlyQuery(sql, schema, text, params = []) {
     await sql.begin('read only', async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`);
       await tx.unsafe(`SET LOCAL search_path TO ${quoteIdent(schema)}, public`);
-      const rows = await tx.unsafe(text, params);
+      // Extended protocol: Postgres refuses more than one statement, so a COMMIT
+      // the splitter missed can't end the READ ONLY transaction.
+      const rows = await tx.unsafe(text, params, { simple: false });
       // Table names for redaction: result columns carry the source table oid.
       const oids = [...new Set((rows.columns || []).map((c) => c.table).filter(Boolean))];
       const names = oids.length
@@ -163,7 +165,11 @@ function proposalView(p) {
   if (p.status === 'pending') out.message = 'Waiting for the user to approve or reject it in pglens (Agent requests). Call proposal_status later.';
   if (p.status === 'running') out.message = 'Approved and running.';
   if (p.status === 'applied') out.results = p.results;
-  if (p.status === 'failed') out.error = `${p.error} (nothing was applied: the transaction rolled back)`;
+  if (p.status === 'failed') {
+    out.error = p.rolledBack
+      ? `${p.error} (nothing was applied: the transaction rolled back)`
+      : `${p.error} (not confirmed as rolled back: some of it may have been applied, e.g. an invalid index. Check the database before proposing it again)`;
+  }
   if (p.status === 'rejected') out.note = p.note || 'Rejected without a note. Ask the user what to change.';
   return out;
 }

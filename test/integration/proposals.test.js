@@ -128,6 +128,49 @@ test('CREATE INDEX CONCURRENTLY runs alone, outside a transaction', async () => 
   assert.match(mixed.text, /on its own/);
 });
 
+test('a failed CREATE INDEX CONCURRENTLY is not reported as rolled back', async () => {
+  await sql`CREATE TABLE prop_t.dupes AS SELECT 1 AS a FROM generate_series(1, 2)`;
+  const [agent] = await Promise.all([
+    tool('propose_write', { sql: 'CREATE UNIQUE INDEX CONCURRENTLY dupes_a ON dupes (a)', reason: 'Enforce uniqueness' }),
+    decideNext('approve'),
+  ]);
+  assert.equal(agent.body.status, 'failed');
+  assert.match(agent.body.error, /not confirmed as rolled back/);
+  const [{ valid }] = await sql`SELECT indisvalid AS valid FROM pg_index WHERE indexrelid = 'prop_t.dupes_a'::regclass`;
+  assert.equal(valid, false); // what the agent must be told about
+});
+
+test('a constraint that fails at COMMIT is reported as rolled back', async () => {
+  await sql`CREATE TABLE prop_t.deferred (a int UNIQUE DEFERRABLE INITIALLY DEFERRED)`;
+  const [agent, user] = await Promise.all([
+    tool('propose_write', { sql: 'INSERT INTO deferred VALUES (1), (1)', reason: 'test' }),
+    decideNext('approve'),
+  ]);
+  assert.equal(user.body.proposal.rolledBack, true);
+  assert.match(agent.body.error, /nothing was applied/);
+});
+
+test('failing to save the outcome of a committed proposal does not call it failed', async (t) => {
+  const proposals = require('../../src/db/proposals');
+  await sql`CREATE TABLE prop_t.saved (a int)`;
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: 'INSERT INTO saved VALUES (1)', reason: 'test' });
+  const rename = fs.renameSync;
+  let writes = 0;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.includes(p.id) && ++writes === 2) throw new Error('ENOSPC: no space left on device');
+    return rename(from, to);
+  });
+  const res = await http(`/api/agent-proposals/${p.id}/approve`, { method: 'POST', body: '{}' });
+  const { error } = await res.json();
+  t.mock.restoreAll();
+  assert.equal(res.status, 500);
+  assert.match(error.message, /was applied/);
+  assert.notEqual(proposals.get(p.id).status, 'failed');
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.saved`;
+  assert.equal(n, 1);
+  proposals.transition(p.id, 'running', { status: 'applied', results: [] });
+});
+
 test('a failing statement rolls back the whole proposal', async () => {
   const [agent] = await Promise.all([
     tool('propose_write', { sql: "INSERT INTO items (name) VALUES ('d'); INSERT INTO items (name) VALUES (NULL)", reason: 'Two inserts' }),
@@ -135,6 +178,7 @@ test('a failing statement rolls back the whole proposal', async () => {
   ]);
   assert.equal(agent.body.status, 'failed');
   assert.match(agent.body.error, /null value/);
+  assert.match(agent.body.error, /nothing was applied/);
   const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.items`;
   assert.equal(n, 3);
 });
@@ -170,6 +214,19 @@ test('preview never executes the SQL, side effects included', async () => {
   assert.deepEqual(body.estimates.map((e) => e.command), ['DELETE', 'INSERT']);
   assert.ok(Date.now() - started < 3000);
   assert.deepEqual(await names(), ['A', 'B', 'C']);
+});
+
+test('preview cannot be escaped by a COMMIT hidden from the splitter', async () => {
+  // Schema-qualified: COMMIT also drops the SET LOCAL search_path.
+  for (const q of [
+    'DELETE FROM items WHERE false -- x\r; COMMIT; DELETE FROM prop_t.items',
+    'DELETE FROM items AS a$b$; COMMIT; DELETE FROM prop_t.items',
+    // Still one statement to the splitter: only the wire protocol stops it.
+    "DELETE FROM items WHERE name = E'a'\n'\\''; COMMIT; DELETE FROM prop_t.items --'",
+  ]) {
+    await previewFile(q);
+    assert.deepEqual(await names(), ['A', 'B', 'C'], q);
+  }
 });
 
 test('preview reports what the planner rejects', async () => {

@@ -142,3 +142,16 @@ test('controlsTransaction flags statements that open or end a transaction', () =
     'CALL begin_import()',
   ]) assert.equal(controlsTransaction(s), false, s);
 });
+
+test('a carriage return ends a line comment, as in Postgres', () => {
+  const { controlsTransaction } = require('../../src/db/statements');
+  assert.deepEqual(splitStatements('SELECT 1 -- x\r; COMMIT'), ['SELECT 1 -- x', 'COMMIT']);
+  assert.deepEqual(splitStatements('-- x\rCOMMIT'), ['-- x\rCOMMIT']); // not comment-only
+  assert.equal(controlsTransaction('-- x\rCOMMIT'), true);
+});
+
+test('a dollar sign inside an identifier does not open a dollar-quote', () => {
+  assert.deepEqual(splitStatements('SELECT 1 AS a$b$; COMMIT'), ['SELECT 1 AS a$b$', 'COMMIT']);
+  assert.deepEqual(splitStatements('SELECT 1 AS é$b$; COMMIT'), ['SELECT 1 AS é$b$', 'COMMIT']);
+  assert.deepEqual(splitStatements('SELECT $é$a;b$é$'), ['SELECT $é$a;b$é$']);
+});
