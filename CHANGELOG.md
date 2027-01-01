@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Editing a connection to point at another database no longer redirects agent
+  requests already waiting on it. Each request records the database it was
+  written for, and pglens refuses to estimate or run it anywhere else. Requests
+  queued by 3.9.0 or earlier don't record one, so they have to be proposed again.
+
 ## [3.9.0] - 2027-01-01
 
 Security release. If you use `pglens mcp`, update now: 3.8.0 and 3.8.1 are

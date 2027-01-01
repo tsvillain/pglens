@@ -325,6 +325,20 @@ async function reserveConnection(connectionId) {
   };
 }
 
+/**
+ * The database a postgres.js client really talks to, as `db on host:port`.
+ * Editing a connection keeps its id, so the id alone doesn't say where SQL runs.
+ */
+function describeTarget(sql) {
+  const { host, port, database } = sql.options;
+  return `${database} on ${[].concat(host).map((h, i) => `${h}:${[].concat(port)[i]}`).join(',')}`;
+}
+
+function getTarget(connectionId) {
+  const conn = connections.get(connectionId);
+  return conn ? describeTarget(conn.pool) : null;
+}
+
 async function getConnections() {
   const result = [];
   for (const [id, conn] of connections.entries()) {
@@ -513,13 +527,14 @@ async function openStandalone({ url, connection, schema } = {}) {
     throw new Error(`${connection ? `No connection "${connection}"` : 'Pick a connection with --connection'}. Saved:\n${names}`);
   }
   const sql = await openPool(rec.meta, await getPassword(rec.id), rec.sslMode);
-  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id };
+  return { sql, label: rec.name, schema: schema || rec.schema || 'public', connectionId: rec.id, target: describeTarget(sql) };
 }
 
 module.exports = {
   openStandalone,
   createPool,
   getPool,
+  getTarget,
   reserveConnection,
   onPoolClosing,
   closePool,

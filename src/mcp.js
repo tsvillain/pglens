@@ -176,7 +176,7 @@ function proposalView(p) {
 
 class ToolError extends Error {}
 
-function createTools({ sql, schema, redact = [], connectionId = null, label = '', waitMs = PROPOSAL_WAIT_MS }) {
+function createTools({ sql, schema, redact = [], connectionId = null, target, label = '', waitMs = PROPOSAL_WAIT_MS }) {
   const isRedacted = compileRedactRules(redact);
 
   return {
@@ -269,7 +269,7 @@ function createTools({ sql, schema, redact = [], connectionId = null, label = ''
       }
       let p;
       try {
-        p = proposals.create({ connectionId, connectionName: label, schema, sql: text, reason });
+        p = proposals.create({ connectionId, connectionName: label, target, schema, sql: text, reason });
       } catch (err) {
         throw new ToolError(err.message);
       }
@@ -354,9 +354,9 @@ async function handleMessage(msg, { tools, label }) {
  * Serve MCP on stdin/stdout until stdin closes. stdout carries protocol
  * messages only; anything human goes to stderr.
  */
-async function serveStdio({ sql, schema, label, connectionId }) {
+async function serveStdio({ sql, schema, label, connectionId, target }) {
   const { redact } = await getConfig().catch(() => ({ redact: [] }));
-  const tools = createTools({ sql, schema, redact, connectionId, label });
+  const tools = createTools({ sql, schema, redact, connectionId, target, label });
   const rl = readline.createInterface({ input: process.stdin });
   const pending = new Set();
 

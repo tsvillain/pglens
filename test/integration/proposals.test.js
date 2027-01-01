@@ -32,6 +32,7 @@ process.env.PGLENS_NO_UPDATE_CHECK = '1';
 const postgres = require('postgres');
 const { startServer } = require('../../src/server');
 const { loadOrCreateToken } = require('../../src/auth');
+const { getTarget } = require('../../src/db/connection');
 
 const BIN = path.join(__dirname, '..', '..', 'bin', 'pglens');
 const sql = postgres(DB_URL, { onnotice: () => {} });
@@ -153,7 +154,7 @@ test('a constraint that fails at COMMIT is reported as rolled back', async () =>
 test('failing to save the outcome of a committed proposal does not call it failed', async (t) => {
   const proposals = require('../../src/db/proposals');
   await sql`CREATE TABLE prop_t.saved (a int)`;
-  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: 'INSERT INTO saved VALUES (1)', reason: 'test' });
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', target: getTarget(connectionId), schema: 'prop_t', sql: 'INSERT INTO saved VALUES (1)', reason: 'test' });
   const rename = fs.renameSync;
   let writes = 0;
   t.mock.method(fs, 'renameSync', (from, to) => {
@@ -186,7 +187,7 @@ test('a failing statement rolls back the whole proposal', async () => {
 // Queued straight to the file, so each test controls the SQL exactly.
 async function previewFile(sqlText) {
   const proposals = require('../../src/db/proposals');
-  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: sqlText, reason: 'test' });
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', target: getTarget(connectionId), schema: 'prop_t', sql: sqlText, reason: 'test' });
   const res = await http(`/api/agent-proposals/${p.id}/preview`, { method: 'POST', body: '{}' });
   const body = await res.json();
   proposals.transition(p.id, 'pending', { status: 'rejected' });
@@ -262,7 +263,7 @@ test('preview gives no estimate for DDL or writes that depend on it', async () =
 
 test('approve refuses SQL that ends the transaction itself', async () => {
   const proposals = require('../../src/db/proposals');
-  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: 'DELETE FROM items; COMMIT; INSERT INTO items (name) VALUES (NULL)', reason: 'test' });
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', target: getTarget(connectionId), schema: 'prop_t', sql: 'DELETE FROM items; COMMIT; INSERT INTO items (name) VALUES (NULL)', reason: 'test' });
   const res = await http(`/api/agent-proposals/${p.id}/approve`, { method: 'POST', body: '{}' });
   assert.equal(res.status, 400);
   assert.equal(proposals.get(p.id).status, 'pending');
@@ -289,4 +290,53 @@ test('a decided proposal cannot be decided again', async () => {
   const { proposals } = await (await http('/api/agent-proposals')).json();
   const res = await http(`/api/agent-proposals/${proposals[0].id}/approve`, { method: 'POST', body: '{}' });
   assert.equal(res.status, 409);
+});
+
+test('a proposal never runs on a database its connection was edited to', async () => {
+  const proposals = require('../../src/db/proposals');
+  const edit = (url, name) => http(`/api/connections/${connectionId}`, {
+    method: 'PUT', body: JSON.stringify({ url, sslMode: 'disable', name, schema: 'prop_t' }),
+  });
+  const otherUrl = Object.assign(new URL(DB_URL), { pathname: '/pglens_prop_other' }).href;
+  await sql.unsafe('DROP DATABASE IF EXISTS pglens_prop_other');
+  await sql.unsafe('CREATE DATABASE pglens_prop_other');
+  const other = postgres(otherUrl, { onnotice: () => {} });
+  try {
+    await other.unsafe('CREATE SCHEMA prop_t; CREATE TABLE prop_t.items (id serial, name text)').simple();
+    const queued = tool('propose_write', { sql: "INSERT INTO items (name) VALUES ('moved')", reason: 'test' });
+    let p;
+    while (!p) {
+      p = proposals.list().find((x) => x.status === 'pending');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    assert.equal((await edit(otherUrl, 'agent-db')).status, 200);
+    for (const action of ['approve', 'preview']) {
+      const res = await http(`/api/agent-proposals/${p.id}/${action}`, { method: 'POST', body: '{}' });
+      assert.equal(res.status, 409, action);
+      assert.match((await res.json()).error.message, /now points to pglens_prop_other on/);
+    }
+    assert.equal(proposals.get(p.id).status, 'pending');
+    assert.equal((await other`SELECT count(*)::int AS n FROM prop_t.items`)[0].n, 0);
+
+    // Renaming, or editing back to the same database, doesn't block it.
+    assert.equal((await edit(DB_URL, 'renamed')).status, 200);
+    const res = await http(`/api/agent-proposals/${p.id}/approve`, { method: 'POST', body: '{}' });
+    assert.equal(res.status, 200);
+    assert.equal((await queued).body.status, 'applied');
+  } finally {
+    await edit(DB_URL, 'agent-db');
+    await other.end();
+    await sql.unsafe('DROP DATABASE IF EXISTS pglens_prop_other');
+  }
+});
+
+test('a proposal with no recorded database is refused', async () => {
+  const proposals = require('../../src/db/proposals');
+  const p = proposals.create({ connectionId, connectionName: 'agent-db', schema: 'prop_t', sql: 'DELETE FROM items', reason: 'test' });
+  const before = await names();
+  const res = await http(`/api/agent-proposals/${p.id}/approve`, { method: 'POST', body: '{}' });
+  assert.equal(res.status, 409);
+  assert.deepEqual(await names(), before);
+  proposals.transition(p.id, 'pending', { status: 'rejected' });
 });

@@ -11,7 +11,7 @@ const express = require('express');
 const { z } = require('zod');
 
 const {
-  getPool, createPool, closePool, checkConnection, getConnections,
+  getPool, getTarget, createPool, closePool, checkConnection, getConnections,
   getConnectionSchema, updateConnectionSchema, updateConnection, reserveConnection,
 } = require('../db/connection');
 const { quoteIdent, quoteQualifiedIdent } = require('../db/identifier');
@@ -1773,6 +1773,20 @@ async function runOutsideTransaction(p, stmt) {
 const ProposalIdParam = z.object({ id: z.string().uuid() });
 const RejectBody = z.object({ note: z.string().max(2000).optional() });
 
+// A connection keeps its id when it is edited to point somewhere else. Refuse to
+// run a proposal anywhere but the database it was written for. Returns true if
+// it sent the refusal.
+function refuseIfRetargeted(p, res) {
+  const now = getTarget(p.connectionId);
+  if (p.target === now) return false;
+  sendError(res, 409, codes.CONFLICT, p.target
+    ? `This was written for ${p.target}, but connection "${p.connectionName}" now points to ${now}`
+    : 'This request does not record which database it was written for', {
+    hint: 'Reject it, restart the agent so it uses the current connection, and have it propose the change again.',
+  });
+  return true;
+}
+
 router.get('/agent-proposals', (_req, res) => {
   res.json({ proposals: proposals.list() });
 });
@@ -1786,6 +1800,7 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
       hint: 'Reconnect it from the sidebar, then approve again.',
     });
   }
+  if (refuseIfRetargeted(p, res)) return undefined;
   if (splitStatements(p.sql).some(controlsTransaction)) {
     return sendError(res, 400, codes.BAD_REQUEST, 'The SQL starts or ends transactions itself, so it would not run all-or-nothing', {
       hint: 'Reject it and ask the agent to propose it without BEGIN, COMMIT, ROLLBACK or SAVEPOINT.',
@@ -1856,6 +1871,7 @@ router.post('/agent-proposals/:id/preview', validate({ params: ProposalIdParam }
       hint: 'Reconnect it from the sidebar, then preview again.',
     });
   }
+  if (refuseIfRetargeted(p, res)) return undefined;
   const statements = splitStatements(p.sql);
   const estimates = [];
   let error = null;

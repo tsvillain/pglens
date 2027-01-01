@@ -39,7 +39,7 @@ function get(id) {
   }
 }
 
-function create({ connectionId, connectionName, schema = 'public', sql, reason }) {
+function create({ connectionId, connectionName, target, schema = 'public', sql, reason }) {
   if (typeof sql !== 'string' || !sql.trim()) throw new Error('`sql` is required.');
   if (sql.length > MAX_SQL) throw new Error(`SQL is longer than ${MAX_SQL} characters.`);
   if (typeof reason !== 'string' || !reason.trim()) throw new Error('`reason` is required: say why this change is needed.');
@@ -47,6 +47,7 @@ function create({ connectionId, connectionName, schema = 'public', sql, reason }
     id: crypto.randomUUID(),
     connectionId,
     connectionName,
+    target, // the database it was written for; approval checks it still matches
     schema,
     sql: sql.trim(),
     reason: reason.trim().slice(0, MAX_REASON),
