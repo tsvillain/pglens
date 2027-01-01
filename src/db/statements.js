@@ -12,7 +12,7 @@
  *   - escape strings           E'...\n'      (backslash escapes)
  *   - quoted identifiers       "..."         ("" escapes a quote)
  *   - dollar-quoted bodies     $tag$...$tag$ (function bodies, etc.)
- *   - line comments            -- ... \n
+ *   - line comments            -- ... \n  (or \r, as in Postgres)
  *   - block comments           /* ... *​/    (nest in Postgres)
  * Everything else is statement text; a bare `;` ends a statement.
  *
@@ -29,10 +29,20 @@
 function matchDollarTag(sql, i) {
   if (sql[i] !== '$') return null;
   if (sql[i + 1] === '$') return '$$';
-  if (!/[A-Za-z_]/.test(sql[i + 1] || '')) return null;
+  if (!/[A-Za-z_\u0080-\uffff]/.test(sql[i + 1] || '')) return null;
   let j = i + 2;
-  while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
+  while (j < sql.length && /[A-Za-z0-9_\u0080-\uffff]/.test(sql[j])) j++;
   return sql[j] === '$' ? sql.slice(i, j + 1) : null;
+}
+
+// Postgres identifiers: any non-ASCII character counts as a letter, and `$` is
+// allowed after the first one, so `a$b$` is a name and not a dollar-quote.
+const IDENT = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*/y;
+
+/** Index of the newline or carriage return ending the line comment at `i`. */
+function lineCommentEnd(sql, i) {
+  while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') i++;
+  return i;
 }
 
 /** True when `stmt` contains only whitespace and comments (no real tokens). */
@@ -43,8 +53,7 @@ function isCommentOnly(stmt) {
     const ch = stmt[i];
     if (/\s/.test(ch)) { i++; continue; }
     if (ch === '-' && stmt[i + 1] === '-') {
-      const end = stmt.indexOf('\n', i);
-      i = end === -1 ? n : end + 1;
+      i = lineCommentEnd(stmt, i);
       continue;
     }
     if (ch === '/' && stmt[i + 1] === '*') {
@@ -78,8 +87,7 @@ function splitStatements(sql) {
 
     // -- line comment
     if (ch === '-' && next === '-') {
-      const end = sql.indexOf('\n', i);
-      const stop = end === -1 ? n : end;
+      const stop = lineCommentEnd(sql, i);
       buf += sql.slice(i, stop);
       i = stop;
       continue;
@@ -99,6 +107,15 @@ function splitStatements(sql) {
       continue;
     }
 
+    // identifier or keyword, taken whole so a `$` inside it opens nothing
+    IDENT.lastIndex = i;
+    const ident = IDENT.exec(sql);
+    if (ident) {
+      buf += ident[0];
+      i += ident[0].length;
+      continue;
+    }
+
     // $tag$ dollar-quoted body $tag$
     const tag = matchDollarTag(sql, i);
     if (tag) {
@@ -113,7 +130,7 @@ function splitStatements(sql) {
     if (ch === "'") {
       const prev = buf[buf.length - 1] || '';
       const beforePrev = buf[buf.length - 2] || '';
-      const isEscape = (prev === 'e' || prev === 'E') && !/[A-Za-z0-9_]/.test(beforePrev);
+      const isEscape = (prev === 'e' || prev === 'E') && !/[A-Za-z0-9_$\u0080-\uffff]/.test(beforePrev);
       let j = i + 1;
       while (j < n) {
         if (isEscape && sql[j] === '\\') { j += 2; continue; }
@@ -163,7 +180,7 @@ function splitStatements(sql) {
 
 // Statements Postgres refuses inside a transaction block ("cannot run inside a
 // transaction block"). Leading comments are skipped.
-const NO_TRANSACTION = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:(?:CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX\s+CONCURRENTLY|REINDEX\b[^;]*\bCONCURRENTLY|ALTER\s+TABLE\b[^;]*\bDETACH\s+PARTITION\b[^;]*\bCONCURRENTLY|VACUUM\b|(?:CREATE|DROP)\s+DATABASE\b|(?:CREATE|DROP)\s+TABLESPACE\b|ALTER\s+SYSTEM\b)/i;
+const NO_TRANSACTION = /^(?:\s|--[^\n\r]*[\n\r]|\/\*[\s\S]*?\*\/)*(?:(?:CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX\s+CONCURRENTLY|REINDEX\b[^;]*\bCONCURRENTLY|ALTER\s+TABLE\b[^;]*\bDETACH\s+PARTITION\b[^;]*\bCONCURRENTLY|VACUUM\b|(?:CREATE|DROP)\s+DATABASE\b|(?:CREATE|DROP)\s+TABLESPACE\b|ALTER\s+SYSTEM\b)/i;
 
 function needsNoTransaction(stmt) {
   return NO_TRANSACTION.test(stmt);
@@ -171,7 +188,7 @@ function needsNoTransaction(stmt) {
 
 // Statements that open, end or split a transaction themselves. Inside a
 // proposal they would break its all-or-nothing run (and a preview's rollback).
-const TRANSACTION_CONTROL = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|PREPARE\s+TRANSACTION|SAVEPOINT|RELEASE)\b/i;
+const TRANSACTION_CONTROL = /^(?:\s|--[^\n\r]*[\n\r]|\/\*[\s\S]*?\*\/)*(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|PREPARE\s+TRANSACTION|SAVEPOINT|RELEASE)\b/i;
 
 function controlsTransaction(stmt) {
   return TRANSACTION_CONTROL.test(stmt);

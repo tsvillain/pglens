@@ -105,6 +105,20 @@ test('a write hidden in a function is stopped by the READ ONLY transaction', asy
   assert.equal(total, 22);
 });
 
+test('a COMMIT hidden from the splitter cannot end the READ ONLY transaction', async () => {
+  for (const q of [
+    'SELECT 1 -- x\r; COMMIT; SELECT mcp_t.sneaky()',
+    'SELECT 1 AS a$b$; COMMIT; SELECT mcp_t.sneaky()',
+    // Still one statement to the splitter: only the wire protocol stops it.
+    "SELECT E'a'\n'\\''; COMMIT; SELECT mcp_t.sneaky() --'",
+  ]) {
+    const res = await tool('query', { sql: q });
+    assert.equal(res.isError, true, q);
+    const [{ total }] = await sql`SELECT sum(total)::int AS total FROM mcp_t.orders`;
+    assert.equal(total, 22, q);
+  }
+});
+
 test('lexical gate rejects plain writes', async () => {
   const res = await tool('query', { sql: 'DELETE FROM users' });
   assert.equal(res.isError, true);

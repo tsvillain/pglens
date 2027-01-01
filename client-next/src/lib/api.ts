@@ -1472,6 +1472,8 @@ const AgentProposalSchema = z.object({
   finishedAt: z.string().optional(),
   note: z.string().nullable().optional(),
   error: z.string().optional(),
+  /** Failed only: true when the transaction is known to have rolled back. */
+  rolledBack: z.boolean().optional(),
   results: z.array(StatementResult).optional(),
 })
 export type AgentProposal = z.infer<typeof AgentProposalSchema>
