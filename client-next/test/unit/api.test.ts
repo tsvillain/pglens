@@ -364,6 +364,30 @@ describe('getSlowStatements', () => {
     expect(result.ddl).toMatch(/CREATE EXTENSION/)
     expect(result.statements).toEqual([])
   })
+
+  it('accepts a hidden statement with a null queryid', async () => {
+    // Other roles' statements arrive with queryid null when the login lacks
+    // pg_read_all_stats; parsing must not reject the whole list.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        status: 'ready',
+        available: true,
+        statements: [
+          {
+            queryid: null, query: null, hidden: true,
+            calls: '7', total_exec_time: 280, mean_exec_time: 40,
+            stddev_exec_time: 4, min_exec_time: 30, max_exec_time: 90,
+            p95_exec_time_est: 46.6, rows: '7',
+            shared_blks_hit: '10', shared_blks_read: '0', shared_blks_written: '0',
+            temp_blks_read: '0', temp_blks_written: '0',
+          },
+        ],
+      }),
+    )
+    const result = await getSlowStatements('conn-1', 'total_exec_time', 50)
+    expect(result.statements[0]?.queryid).toBeNull()
+    expect(result.statements[0]?.hidden).toBe(true)
+  })
 })
 
 describe('statement actions', () => {

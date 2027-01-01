@@ -1086,8 +1086,11 @@ export function terminateBackend(connectionId: string, pid: number) {
 // arrive as strings; the float8 `*_exec_time` values (milliseconds) arrive as
 // numbers. `p95_exec_time_est` is derived server-side (mean + 1.6449·stddev,
 // clamped) since pg_stat_statements stores no true percentiles.
+// `queryid` is null and `hidden` true for a statement run by another role when
+// this login lacks pg_read_all_stats: its timings are known, its text is not.
 const SlowStatementSchema = z.object({
-  queryid: z.string(),
+  queryid: z.string().nullable(),
+  hidden: z.boolean().optional(),
   query: z.string().nullable(),
   calls: Numeric,
   total_exec_time: Numeric,
@@ -1454,6 +1457,8 @@ export function generateNlSql(
 
 // ---- Agent write proposals (pglens mcp) -------------------------------------------
 
+const StatementResult = z.object({ command: z.string().nullable(), rowCount: z.number() })
+
 const AgentProposalSchema = z.object({
   id: z.string(),
   connectionId: z.string(),
@@ -1467,7 +1472,9 @@ const AgentProposalSchema = z.object({
   finishedAt: z.string().optional(),
   note: z.string().nullable().optional(),
   error: z.string().optional(),
-  results: z.array(z.object({ command: z.string().nullable(), rowCount: z.number() })).optional(),
+  /** Failed only: true when the transaction is known to have rolled back. */
+  rolledBack: z.boolean().optional(),
+  results: z.array(StatementResult).optional(),
 })
 export type AgentProposal = z.infer<typeof AgentProposalSchema>
 
@@ -1481,6 +1488,21 @@ export function listAgentProposals(signal?: AbortSignal) {
 /** Runs the proposal's SQL in one transaction on its connection. */
 export function approveAgentProposal(id: string) {
   return postJson(`/api/agent-proposals/${id}/approve`, {}, AgentProposalResponse)
+}
+
+const RowEstimateSchema = z.object({ command: z.string(), table: z.string().nullable(), rows: z.number().nullable() })
+export type RowEstimate = z.infer<typeof RowEstimateSchema>
+
+const AgentPreviewResponse = z.object({
+  /** Planner estimate per statement; rows is null where there is none (DDL, …). */
+  estimates: z.array(RowEstimateSchema).nullable(),
+  /** The planner rejected the SQL. */
+  error: z.string().nullable(),
+})
+
+/** Planner row estimates for the proposal's writes. Plans only; runs nothing. */
+export function previewAgentProposal(id: string) {
+  return postJson(`/api/agent-proposals/${id}/preview`, {}, AgentPreviewResponse)
 }
 
 export function rejectAgentProposal(id: string, note?: string) {

@@ -380,8 +380,9 @@ newer version once a day (npm if GitHub is unreachable; set
 internet is AI mode with a cloud provider, and only when you ask a question; see
 [AI mode](#ai-mode-beta) for exactly what is sent.
 
-The pglens.org website counts page views with cookieless Vercel Web Analytics.
-That is the website only, never the app. Details: [pglens.org/privacy](https://pglens.org/privacy).
+The pglens.org website counts page views with cookieless Vercel Web Analytics
+and records anonymous sessions with Microsoft Clarity (cookies off, typed text
+masked). That is the website only, never the app. Details: [pglens.org/privacy](https://pglens.org/privacy).
 
 ## License
 

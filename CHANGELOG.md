@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.0] - 2027-01-01
+
+Security release. If you use `pglens mcp`, update now: 3.8.0 and 3.8.1 are
+affected.
+
+### Security
+
+- A coding agent could write to the database without approval through the MCP
+  `query` tool. A `COMMIT` hidden from pglens behind a carriage return in a
+  comment, or a `$` in a name, ended the read-only transaction, so a function
+  called after it could write. pglens now reads both the way Postgres does, and
+  sends agent SQL so that Postgres refuses more than one statement at a time.
+
+### Added
+
+- **Estimate rows** on an agent request shows how many rows the query planner
+  expects each write to touch, before you approve it. It only plans the SQL;
+  it never runs it.
+
+### Fixed
+
+- A failed agent request is only called rolled back when it was. A failed
+  `CREATE INDEX CONCURRENTLY` can leave an invalid index, and a request that
+  committed but whose result could not be saved was reported as failed.
+- The slow query view no longer fails with "Expected string, received null"
+  when the login lacks `pg_read_all_stats`. Postgres returns other roles'
+  statements with a null `queryid` and hidden text; those rows now show as
+  "Hidden: run by another role" with their timings, and a note above the
+  table says how many there are. Explain and Copy stay off for them.
+
 ## [3.8.1] - 2026-12-05
 
 ### Fixed
@@ -804,7 +834,9 @@ migration 301-redirects to `/` so existing bookmarks keep working.
 - SQL injection prevention via table name sanitization
 - Input validation for pagination parameters
 
-[Unreleased]: https://github.com/tsvillain/pglens/compare/v3.8.0...HEAD
+[Unreleased]: https://github.com/tsvillain/pglens/compare/v3.9.0...HEAD
+[3.9.0]: https://github.com/tsvillain/pglens/compare/v3.8.1...v3.9.0
+[3.8.1]: https://github.com/tsvillain/pglens/compare/v3.8.0...v3.8.1
 [3.8.0]: https://github.com/tsvillain/pglens/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/tsvillain/pglens/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/tsvillain/pglens/compare/v3.5.1...v3.6.0

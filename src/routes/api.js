@@ -23,8 +23,8 @@ const { buildUpdateRow } = require('../db/update');
 const { buildInsertRow } = require('../db/insert');
 const { EXPORT_FORMATS, FORMAT_META, createSerializer, sqlLiteral } = require('../db/export');
 const { IMPORT_MODES, buildImportStatement, batchSizeFor } = require('../db/import');
-const { splitStatements, needsNoTransaction } = require('../db/statements');
-const { extractExplainTiming } = require('../db/explain');
+const { splitStatements, needsNoTransaction, controlsTransaction } = require('../db/statements');
+const { extractExplainTiming, estimateWriteRows } = require('../db/explain');
 const operations = require('../db/operations');
 const slowQueries = require('../db/slowQueries');
 const indexAdvisor = require('../db/indexAdvisor');
@@ -1744,6 +1744,15 @@ const AiConfigBody = z.object({
 
 // ---- Agent write proposals --------------------------------------------------
 
+async function runStatements(tx, statements) {
+  const out = [];
+  for (const stmt of statements) {
+    const r = await tx.query(stmt);
+    out.push({ command: r.command || null, rowCount: r.rowCount ?? 0 });
+  }
+  return out;
+}
+
 async function runOutsideTransaction(p, stmt) {
   const conn = await reserveConnection(p.connectionId);
   try {
@@ -1777,32 +1786,125 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
       hint: 'Reconnect it from the sidebar, then approve again.',
     });
   }
+  if (splitStatements(p.sql).some(controlsTransaction)) {
+    return sendError(res, 400, codes.BAD_REQUEST, 'The SQL starts or ends transactions itself, so it would not run all-or-nothing', {
+      hint: 'Reject it and ask the agent to propose it without BEGIN, COMMIT, ROLLBACK or SAVEPOINT.',
+    });
+  }
   const moved = proposals.transition(p.id, 'pending', { status: 'running', decidedAt: new Date().toISOString() });
   if (moved.error) return sendError(res, 409, codes.CONFLICT, `Proposal is already ${moved.proposal.status}`);
 
   const statements = splitStatements(p.sql);
+  const inTransaction = !(statements.length === 1 && needsNoTransaction(statements[0]));
+  let committing = false;
+  let outcome;
   try {
     // CREATE INDEX CONCURRENTLY and the like can't run in a transaction; propose_write
     // only accepts them as the proposal's single statement.
-    const results = statements.length === 1 && needsNoTransaction(statements[0])
-      ? await runOutsideTransaction(p, statements[0])
-      : await pool.transaction(async (tx) => {
+    const results = inTransaction
+      ? await pool.transaction(async (tx) => {
         await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
-        const out = [];
-        for (const stmt of statements) {
-          const r = await tx.query(stmt);
-          out.push({ command: r.command || null, rowCount: r.rowCount ?? 0 });
-        }
+        const out = await runStatements(tx, statements);
+        committing = true;
         return out;
-      });
-    const done = proposals.transition(p.id, 'running', { status: 'applied', results, finishedAt: new Date().toISOString() });
-    logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
+      })
+      : await runOutsideTransaction(p, statements[0]);
+    outcome = { status: 'applied', results };
+  } catch (err) {
+    // Certain before COMMIT is sent, or when Postgres itself refuses the COMMIT
+    // (a deferred constraint). A connection lost during COMMIT could be either way,
+    // and outside a transaction a failure can leave an invalid index behind.
+    const rolledBack = inTransaction && (!committing || err.severity === 'ERROR');
+    outcome = { status: 'failed', error: err.message, rolledBack };
+  }
+
+  // Recorded apart from the run: failing to save the outcome must not change it.
+  try {
+    const done = proposals.transition(p.id, 'running', { ...outcome, finishedAt: new Date().toISOString() });
+    if (done.error) throw new Error(`proposal file: ${done.error}`);
+    if (outcome.status === 'applied') logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
+    else logger.warn({ proposal: p.id, err: outcome.error }, 'agent proposal failed');
     res.json({ proposal: done.proposal });
   } catch (err) {
-    const done = proposals.transition(p.id, 'running', { status: 'failed', error: err.message, finishedAt: new Date().toISOString() });
-    logger.warn({ proposal: p.id, err: err.message }, 'agent proposal failed');
-    res.json({ proposal: done.proposal });
+    logger.error({ proposal: p.id, outcome: outcome.status, err: err.message }, 'agent proposal outcome not saved');
+    const what = outcome.status === 'applied' ? 'The SQL was applied' : `The SQL failed (${outcome.error})`;
+    sendError(res, 500, codes.INTERNAL, `${what}, but pglens could not save that: ${err.message}`, {
+      hint: outcome.status === 'applied' ? 'Do not run it again.' : undefined,
+    });
   }
+});
+
+// Row estimate for the approval card: plain EXPLAIN of each write, which plans
+// but never executes, so the agent's SQL runs nothing before it is approved.
+// Planner estimates, not counts. Each statement is planned against the
+// database as it is now, before the proposal's earlier statements ran.
+const LEADING_COMMENTS = /^(?:\s|--[^\n\r]*[\n\r]|\/\*[\s\S]*?\*\/)*/;
+const WRITE_START = /^(?:INSERT|UPDATE|DELETE|MERGE|WITH)\b/i;
+// ponytail: a SELECT calling a side-effecting function (set_config, DDL wrappers) slips past this.
+const READ_START = /^(?:SELECT|VALUES|TABLE|SHOW)\b/i;
+const unplanned = (stmt) => {
+  const command = stmt.replace(LEADING_COMMENTS, '').split(/\s+/).slice(0, 2).join(' ').toUpperCase();
+  return { command, table: null, rows: null };
+};
+
+router.post('/agent-proposals/:id/preview', validate({ params: ProposalIdParam }), async (req, res) => {
+  const p = proposals.get(req.params.id);
+  if (!p) return sendError(res, 404, codes.NOT_FOUND, 'Proposal not found');
+  const pool = getPool(p.connectionId);
+  if (!pool) {
+    return sendError(res, 503, codes.NO_CONNECTION, `Connection "${p.connectionName}" is not open in pglens`, {
+      hint: 'Reconnect it from the sidebar, then preview again.',
+    });
+  }
+  const statements = splitStatements(p.sql);
+  const estimates = [];
+  let error = null;
+  try {
+    await pool.transaction(async (tx) => {
+      // Planning still takes the statement's locks; READ ONLY and the timeouts
+      // keep that short and harmless. Rolled back below.
+      await tx.query('SET TRANSACTION READ ONLY');
+      await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
+      await tx.query("SET LOCAL statement_timeout = '3s'");
+      await tx.query("SET LOCAL lock_timeout = '1s'");
+      let schemaChangedFirst = false;
+      for (const [i, stmt] of statements.entries()) {
+        const body = stmt.replace(LEADING_COMMENTS, '');
+        if (!WRITE_START.test(body)) {
+          estimates.push(unplanned(stmt));
+          // Reads can't change what a later write plans against; DDL, SET,
+          // GRANT and the rest can.
+          if (!READ_START.test(body)) schemaChangedFirst = true;
+          continue;
+        }
+        try {
+          const r = await tx.query(`EXPLAIN (FORMAT JSON) ${stmt}`);
+          // A WITH … SELECT has no write node: still list it, so there is
+          // one estimate per statement.
+          estimates.push(estimateWriteRows(r.rows) || { command: 'SELECT', table: null, rows: null });
+        } catch (err) {
+          // Connection trouble or a killed session, not the SQL.
+          if (!err.severity || err.severity === 'FATAL' || err.severity === 'PANIC') throw err;
+          if (schemaChangedFirst || err.code === '55P03' || err.code === '57014') {
+            // It may depend on what an earlier, unplanned statement creates, or
+            // planning hit a lock or the timeout: no estimate from here on,
+            // rather than an error the real run wouldn't have.
+            estimates.push(...statements.slice(i).map(unplanned));
+          } else {
+            error = statements.length > 1 ? `statement ${i + 1}: ${err.message}` : err.message;
+          }
+          break;
+        }
+      }
+      throw ROLLBACK;
+    });
+  } catch (err) {
+    if (err !== ROLLBACK) {
+      logger.warn({ proposal: p.id, err: err.message }, 'agent proposal estimate failed');
+      return sendError(res, 500, codes.DB_ERROR, `Preview failed: ${err.message}`);
+    }
+  }
+  res.json({ estimates: error ? null : estimates, error });
 });
 
 router.post('/agent-proposals/:id/reject',

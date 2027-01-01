@@ -51,6 +51,11 @@ async function notifyClosing(connectionId) {
   }
 }
 
+// postgres.js sends a query with no parameters over the simple protocol, which
+// runs every statement in the text. The extended protocol accepts exactly one,
+// so a statement hidden from our splitter is refused by Postgres, not executed.
+const ONE_STATEMENT = { simple: false };
+
 function createPoolWrapper(sqlClient) {
   return {
     query: async (queryText, params) => {
@@ -130,6 +135,7 @@ function createPoolWrapper(sqlClient) {
         const result = await reserved.unsafe(
           `EXPLAIN (FORMAT JSON) ${queryText}`,
           params || [],
+          ONE_STATEMENT,
         );
         return { rows: result };
       } finally {
@@ -156,7 +162,7 @@ function createPoolWrapper(sqlClient) {
       sqlClient.begin(async (sql) => {
         const tx = {
           query: async (queryText, params) => {
-            const result = await sql.unsafe(queryText, params || []);
+            const result = await sql.unsafe(queryText, params || [], ONE_STATEMENT);
             return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
           },
         };
@@ -312,7 +318,7 @@ async function reserveConnection(connectionId) {
   const reserved = await conn.pool.reserve();
   return {
     query: async (queryText, params) => {
-      const result = await reserved.unsafe(queryText, params || []);
+      const result = await reserved.unsafe(queryText, params || [], ONE_STATEMENT);
       return { rows: result, fields: result.columns || [], rowCount: result.count, command: result.command };
     },
     release: () => reserved.release(),

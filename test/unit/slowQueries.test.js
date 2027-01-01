@@ -98,6 +98,28 @@ test('getStatements returns ready rows with a derived p95 and a safe ORDER BY', 
   assert.equal(listCall.params[0], 25);
 });
 
+test('getStatements keeps statements hidden from this login and flags them', async () => {
+  // Without pg_read_all_stats, Postgres returns other roles' rows with a NULL
+  // queryid and placeholder text. They stay in the list (their time is real
+  // load) but carry hidden: true and no query text to EXPLAIN or copy.
+  const pool = fakePool([
+    ['pg_available_extensions', [{ installed: true, available: true }]],
+    ['FROM pg_stat_statements', [
+      { queryid: '1', query: 'SELECT 1', calls: '3', mean_exec_time: 5, stddev_exec_time: 1, max_exec_time: 9 },
+      { queryid: null, query: '<insufficient privilege>', calls: '7', mean_exec_time: 40, stddev_exec_time: 4, max_exec_time: 90 },
+    ]],
+  ]);
+  const result = await getStatements(pool, {});
+  assert.equal(result.status, 'ready');
+  assert.equal(result.statements.length, 2);
+  assert.equal(result.statements[0].hidden, false);
+  assert.equal(result.statements[0].query, 'SELECT 1');
+  assert.equal(result.statements[1].hidden, true);
+  assert.equal(result.statements[1].queryid, null);
+  assert.equal(result.statements[1].query, null);
+  assert.ok(result.statements[1].p95_exec_time_est > 40);
+});
+
 test('getStatements maps a sort key off the allowlist to the default column', async () => {
   const pool = fakePool([
     ['pg_available_extensions', [{ installed: true, available: true }]],

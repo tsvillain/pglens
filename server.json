@@ -8,13 +8,13 @@
     "url": "https://github.com/tsvillain/pglens",
     "source": "github"
   },
-  "version": "3.8.1",
+  "version": "3.9.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "pglens",
-      "version": "3.8.1",
+      "version": "3.9.0",
       "transport": {
         "type": "stdio"
       },
