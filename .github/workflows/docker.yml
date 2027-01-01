@@ -10,7 +10,11 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   image:
+    needs: test
     name: Build & push to GHCR
     runs-on: ubuntu-latest
     steps:
