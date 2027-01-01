@@ -315,7 +315,10 @@ function getPool(connectionId) {
 async function reserveConnection(connectionId) {
   const conn = connections.get(connectionId);
   if (!conn) return null;
-  const reserved = await conn.pool.reserve();
+  return wrapReserved(await conn.pool.reserve());
+}
+
+function wrapReserved(reserved) {
   return {
     query: async (queryText, params) => {
       const result = await reserved.unsafe(queryText, params || [], ONE_STATEMENT);
@@ -323,6 +326,24 @@ async function reserveConnection(connectionId) {
     },
     release: () => reserved.release(),
   };
+}
+
+/**
+ * Run `fn({ transaction, reserve })` on a connection of its own, closed
+ * afterwards. Agent SQL can change session state (SET, SET ROLE, temp tables,
+ * advisory locks) that outlives its transaction; on a pooled backend the next
+ * query would inherit it.
+ */
+async function withOwnConnection(connectionId, fn) {
+  const sql = postgres({ ...connections.get(connectionId).pool.options, max: 1 });
+  try {
+    return await fn({
+      transaction: createPoolWrapper(sql).transaction,
+      reserve: async () => wrapReserved(await sql.reserve()),
+    });
+  } finally {
+    await sql.end({ timeout: 5 }).catch(() => { /* already gone */ });
+  }
 }
 
 /**
@@ -536,6 +557,7 @@ module.exports = {
   getPool,
   getTarget,
   reserveConnection,
+  withOwnConnection,
   onPoolClosing,
   closePool,
   checkConnection,

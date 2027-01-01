@@ -169,7 +169,10 @@ test('failing to save the outcome of a committed proposal does not call it faile
   assert.notEqual(proposals.get(p.id).status, 'failed');
   const [{ n }] = await sql`SELECT count(*)::int AS n FROM prop_t.saved`;
   assert.equal(n, 1);
-  proposals.transition(p.id, 'running', { status: 'applied', results: [] });
+
+  // Once the disk is writable again, the real outcome is recorded.
+  await http('/api/agent-proposals');
+  assert.equal(proposals.get(p.id).status, 'applied');
 });
 
 test('a failing statement rolls back the whole proposal', async () => {
@@ -339,4 +342,83 @@ test('a proposal with no recorded database is refused', async () => {
   assert.equal(res.status, 409);
   assert.deepEqual(await names(), before);
   proposals.transition(p.id, 'pending', { status: 'rejected' });
+});
+
+test('settings a proposal changes do not reach later queries', async () => {
+  const proposals = require('../../src/db/proposals');
+  const { getPool } = require('../../src/db/connection');
+  const p = proposals.create({
+    connectionId, connectionName: 'agent-db', target: getTarget(connectionId), schema: 'prop_t',
+    sql: "SET statement_timeout = '7s'; SET search_path TO pg_catalog; CREATE TEMP TABLE leak (a int)", reason: 'test',
+  });
+  const res = await http(`/api/agent-proposals/${p.id}/approve`, { method: 'POST', body: '{}' });
+  assert.equal((await res.json()).proposal.status, 'applied');
+  const seen = await Promise.all(Array.from({ length: 30 }, () => getPool(connectionId).query(
+    "SELECT current_setting('statement_timeout') AS t, current_setting('search_path') AS s, to_regclass('pg_temp.leak') AS l",
+  )));
+  for (const { rows: [r] } of seen) {
+    assert.notEqual(r.t, '7s');
+    assert.notEqual(r.s, 'pg_catalog');
+    assert.equal(r.l, null);
+  }
+});
+
+test('a server stopped mid-run: SIGTERM waits for the outcome, SIGKILL is recovered on restart', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pglens-restart-itest-'));
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const env = { ...process.env, HOME: home, PGLENS_PORT: String(port) };
+  let server, cookie;
+  const call = (p, init = {}) => fetch(`http://127.0.0.1:${port}${p}`, { ...init, headers: { 'content-type': 'application/json', cookie } });
+  const start = async () => {
+    server = spawn(process.execPath, [BIN, 'serve'], { env, stdio: 'ignore' });
+    for (let i = 0; i < 100; i++) {
+      if (await fetch(`http://127.0.0.1:${port}/api/health`).then((r) => r.ok, () => false)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    cookie = `pglens_token=${fs.readFileSync(path.join(home, '.pglens', 'token'), 'utf8').trim()}`;
+  };
+  const stop = (signal) => new Promise((r) => { server.once('exit', r); server.kill(signal); });
+  const file = (id) => path.join(home, '.pglens', 'proposals', `${id}.json`);
+  const read = (id) => JSON.parse(fs.readFileSync(file(id), 'utf8'));
+  // Approve a proposal and return once it is executing in Postgres.
+  const approveAndWait = async (id, sqlText, conn) => {
+    fs.mkdirSync(path.dirname(file(id)), { recursive: true });
+    fs.writeFileSync(file(id), JSON.stringify({
+      id, connectionId: conn, connectionName: 'r', target: getTarget(connectionId), schema: 'prop_t',
+      sql: sqlText, reason: 'test', status: 'pending', createdAt: new Date().toISOString(),
+    }));
+    call(`/api/agent-proposals/${id}/approve`, { method: 'POST', body: '{}' }).catch(() => {});
+    for (let i = 0; i < 100; i++) {
+      const [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%' AND state = 'active'`;
+      if (n) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error('proposal never started');
+  };
+  try {
+    await start();
+    const conn = (await (await call('/api/connect', {
+      method: 'POST', body: JSON.stringify({ url: DB_URL, sslMode: 'disable', name: 'r', schema: 'prop_t' }),
+    })).json()).connectionId;
+
+    const a = '11111111-1111-4111-8111-111111111111';
+    await approveAndWait(a, 'SELECT pg_sleep(1)', conn);
+    await stop('SIGTERM');
+    assert.equal(read(a).status, 'applied');
+
+    await start();
+    const b = '22222222-2222-4222-8222-222222222222';
+    await approveAndWait(b, 'SELECT pg_sleep(3)', conn);
+    await stop('SIGKILL');
+    assert.equal(read(b).status, 'running');
+
+    await start();
+    const { proposals } = await (await call('/api/agent-proposals')).json();
+    const p = proposals.find((x) => x.id === b);
+    assert.equal(p.status, 'failed');
+    assert.equal(p.rolledBack, false);
+    assert.match(p.error, /stopped while this was running/);
+  } finally {
+    await stop('SIGKILL');
+  }
 });

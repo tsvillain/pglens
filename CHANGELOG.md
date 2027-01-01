@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests already waiting on it. Each request records the database it was
   written for, and pglens refuses to estimate or run it anywhere else. Requests
   queued by 3.9.0 or earlier don't record one, so they have to be proposed again.
+- An agent request no longer stays on "running" forever when pglens stops while
+  it runs. Stopping pglens normally waits for it to finish; after a crash, the
+  next start marks it failed and says to check the database.
+- Settings changed by an approved request (`SET`, `SET ROLE`, temporary tables)
+  no longer carry over to later queries. Each request runs on its own database
+  connection, closed afterwards.
 
 ## [3.9.0] - 2027-01-01
 

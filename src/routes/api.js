@@ -12,7 +12,7 @@ const { z } = require('zod');
 
 const {
   getPool, getTarget, createPool, closePool, checkConnection, getConnections,
-  getConnectionSchema, updateConnectionSchema, updateConnection, reserveConnection,
+  getConnectionSchema, updateConnectionSchema, updateConnection, withOwnConnection, onPoolClosing,
 } = require('../db/connection');
 const { quoteIdent, quoteQualifiedIdent } = require('../db/identifier');
 const { buildWhere } = require('../db/filter');
@@ -1753,16 +1753,72 @@ async function runStatements(tx, statements) {
   return out;
 }
 
-async function runOutsideTransaction(p, stmt) {
-  const conn = await reserveConnection(p.connectionId);
+// Run an approved proposal and return what to record about it. Never throws.
+async function runProposal(p) {
+  const statements = splitStatements(p.sql);
+  const searchPath = `search_path TO ${quoteIdent(p.schema || 'public')}, public`;
+  // CREATE INDEX CONCURRENTLY and the like can't run in a transaction; propose_write
+  // only accepts them as the proposal's single statement.
+  const inTransaction = !(statements.length === 1 && needsNoTransaction(statements[0]));
+  let committing = false;
   try {
-    await conn.query(`SET search_path TO ${quoteIdent(p.schema || 'public')}, public`);
-    const r = await conn.query(stmt);
-    return [{ command: r.command || null, rowCount: r.rowCount ?? 0 }];
-  } finally {
-    // The backend goes back to the pool: don't leave the agent's search_path on it.
-    try { await conn.query('RESET search_path'); } catch { /* connection already gone */ }
-    conn.release();
+    const results = await withOwnConnection(p.connectionId, async ({ transaction, reserve }) => {
+      if (!inTransaction) {
+        const conn = await reserve();
+        try {
+          await conn.query(`SET ${searchPath}`);
+          return await runStatements(conn, statements);
+        } finally {
+          conn.release();
+        }
+      }
+      return transaction(async (tx) => {
+        await tx.query(`SET LOCAL ${searchPath}`);
+        const out = await runStatements(tx, statements);
+        committing = true;
+        return out;
+      });
+    });
+    return { status: 'applied', results, finishedAt: new Date().toISOString() };
+  } catch (err) {
+    // Certain before COMMIT is sent, or when Postgres itself refuses the COMMIT
+    // (a deferred constraint). A connection lost during COMMIT could be either way,
+    // and outside a transaction a failure can leave an invalid index behind.
+    const rolledBack = inTransaction && (!committing || err.severity === 'ERROR');
+    return { status: 'failed', error: err.message, rolledBack, finishedAt: new Date().toISOString() };
+  }
+}
+
+// Runs in progress: { connectionId, done }. Disconnecting, editing the connection
+// or shutting down waits for them, so their outcome is recorded.
+const activeRuns = new Set();
+onPoolClosing((connectionId) => Promise.all(
+  [...activeRuns].filter((r) => connectionId === null || r.connectionId === connectionId).map((r) => r.done),
+));
+
+// Outcomes that couldn't be written (disk full): kept here and retried.
+const unsavedOutcomes = new Map();
+function retryUnsaved() {
+  for (const [id, outcome] of unsavedOutcomes) {
+    try {
+      proposals.transition(id, 'running', outcome);
+      unsavedOutcomes.delete(id);
+    } catch { /* still can't write; try again next time */ }
+  }
+}
+
+// Recorded apart from the run: failing to save the outcome must not change it.
+function saveOutcome(p, outcome) {
+  try {
+    const done = proposals.transition(p.id, 'running', outcome);
+    if (done.error) throw new Error(`proposal file: ${done.error}`);
+    if (outcome.status === 'applied') logger.info({ proposal: p.id, statements: outcome.results.length }, 'agent proposal applied');
+    else logger.warn({ proposal: p.id, err: outcome.error }, 'agent proposal failed');
+    return { proposal: done.proposal };
+  } catch (err) {
+    unsavedOutcomes.set(p.id, outcome);
+    logger.error({ proposal: p.id, outcome: outcome.status, err: err.message }, 'agent proposal outcome not saved');
+    return { saveError: err.message };
   }
 }
 //
@@ -1788,6 +1844,7 @@ function refuseIfRetargeted(p, res) {
 }
 
 router.get('/agent-proposals', (_req, res) => {
+  retryUnsaved();
   res.json({ proposals: proposals.list() });
 });
 
@@ -1806,47 +1863,21 @@ router.post('/agent-proposals/:id/approve', validate({ params: ProposalIdParam }
       hint: 'Reject it and ask the agent to propose it without BEGIN, COMMIT, ROLLBACK or SAVEPOINT.',
     });
   }
-  const moved = proposals.transition(p.id, 'pending', { status: 'running', decidedAt: new Date().toISOString() });
+  const moved = proposals.transition(p.id, 'pending', {
+    status: 'running', runner: process.pid, decidedAt: new Date().toISOString(),
+  });
   if (moved.error) return sendError(res, 409, codes.CONFLICT, `Proposal is already ${moved.proposal.status}`);
 
-  const statements = splitStatements(p.sql);
-  const inTransaction = !(statements.length === 1 && needsNoTransaction(statements[0]));
-  let committing = false;
-  let outcome;
-  try {
-    // CREATE INDEX CONCURRENTLY and the like can't run in a transaction; propose_write
-    // only accepts them as the proposal's single statement.
-    const results = inTransaction
-      ? await pool.transaction(async (tx) => {
-        await tx.query(`SET LOCAL search_path TO ${quoteIdent(p.schema || 'public')}, public`);
-        const out = await runStatements(tx, statements);
-        committing = true;
-        return out;
-      })
-      : await runOutsideTransaction(p, statements[0]);
-    outcome = { status: 'applied', results };
-  } catch (err) {
-    // Certain before COMMIT is sent, or when Postgres itself refuses the COMMIT
-    // (a deferred constraint). A connection lost during COMMIT could be either way,
-    // and outside a transaction a failure can leave an invalid index behind.
-    const rolledBack = inTransaction && (!committing || err.severity === 'ERROR');
-    outcome = { status: 'failed', error: err.message, rolledBack };
-  }
-
-  // Recorded apart from the run: failing to save the outcome must not change it.
-  try {
-    const done = proposals.transition(p.id, 'running', { ...outcome, finishedAt: new Date().toISOString() });
-    if (done.error) throw new Error(`proposal file: ${done.error}`);
-    if (outcome.status === 'applied') logger.info({ proposal: p.id, statements: statements.length }, 'agent proposal applied');
-    else logger.warn({ proposal: p.id, err: outcome.error }, 'agent proposal failed');
-    res.json({ proposal: done.proposal });
-  } catch (err) {
-    logger.error({ proposal: p.id, outcome: outcome.status, err: err.message }, 'agent proposal outcome not saved');
-    const what = outcome.status === 'applied' ? 'The SQL was applied' : `The SQL failed (${outcome.error})`;
-    sendError(res, 500, codes.INTERNAL, `${what}, but pglens could not save that: ${err.message}`, {
-      hint: outcome.status === 'applied' ? 'Do not run it again.' : undefined,
-    });
-  }
+  const run = { connectionId: p.connectionId };
+  run.done = runProposal(p).then((outcome) => ({ outcome, ...saveOutcome(p, outcome) }));
+  activeRuns.add(run);
+  const { outcome, proposal, saveError } = await run.done;
+  activeRuns.delete(run);
+  if (proposal) return res.json({ proposal });
+  const what = outcome.status === 'applied' ? 'The SQL was applied' : `The SQL failed (${outcome.error})`;
+  return sendError(res, 500, codes.INTERNAL, `${what}, but pglens could not save that: ${saveError}`, {
+    hint: outcome.status === 'applied' ? 'Do not run it again.' : undefined,
+  });
 });
 
 // Row estimate for the approval card: plain EXPLAIN of each write, which plans

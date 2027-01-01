@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 
 const { PGLENS_DIR, ensureDir } = require('../config/paths');
 
@@ -80,4 +81,41 @@ function transition(id, from, patch) {
   return { proposal: write({ ...p, ...patch }) };
 }
 
-module.exports = { create, get, list, transition, MAX_SQL };
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+/**
+ * Close proposals left `running` by a server that died mid-run. Call at startup,
+ * before this process runs any: a `runner` equal to our own pid is then an
+ * earlier process (always so in a container, where the server is pid 1).
+ * Another live pglens server's runs are left alone. The outcome is unknown, so
+ * these are not marked as rolled back.
+ * ponytail: a pid reused since by another program, with no reboot, still looks
+ * alive; store the process start time if that ever happens.
+ */
+function recoverInterrupted() {
+  const bootedAt = Date.now() - os.uptime() * 1000;
+  const recovered = [];
+  for (const p of list()) {
+    if (p.status !== 'running') continue;
+    const running = p.runner && p.runner !== process.pid
+      && Date.parse(p.decidedAt) > bootedAt && isAlive(p.runner);
+    if (running) continue;
+    transition(p.id, 'running', {
+      status: 'failed',
+      error: 'pglens stopped while this was running',
+      rolledBack: false,
+      finishedAt: new Date().toISOString(),
+    });
+    recovered.push(p.id);
+  }
+  return recovered;
+}
+
+module.exports = { create, get, list, transition, recoverInterrupted, MAX_SQL };
